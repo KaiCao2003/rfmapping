@@ -54,7 +54,7 @@ The normal import surface is:
 from RF.rflocate import (
     RFMap, RFMapList, RFResult, asrfmap,
     load_rfmap, load_rf, save_rf, rf_result_path, detect_rf,
-    load_rf_tc, rf_tc_table, save_rf_tc, fit_rf_gaussians,
+    load_rf_tc, rf_tc_table, save_rf_tc, fit_rf_gaussians, detect_gaussian_rf,
 )
 ```
 
@@ -64,6 +64,7 @@ from RF.rflocate import (
 | `RF.rflocate.results` | Detected result object and deterministic mask views |
 | `RF.rflocate.io` | Source and detection file I/O |
 | `RF.rflocate.detection` | Detection from prepared 1-D or 2-D responses |
+| `RF.rflocate.gaussian_detection` | Independent signed Gaussian detection from a unit's windowed counts |
 | `RF.rflocate.fitting` | Continuous signed Gaussian fits sized by supplied detection regions |
 | `RF.rflocate.rates` | Presentation counts and response-rate conversion |
 | `RF.rflocate.trials` | Reconstruction of aligned regular-stimulus trials |
@@ -75,6 +76,26 @@ from RF.rflocate import (
 Modules beginning with `_` are implementation details. The root API does not
 import plotting or the complete recording workflow. Existing root notebooks
 and the MATLAB bridge `locate_rf.py` retain their locations.
+
+## Independent Gaussian detection
+
+`detect_gaussian_rf` compares one signed, axis-aligned 2-D Gaussian plus a
+constant offset with a spatially constant firing rate. Pass one unit's counts
+summed over the response window. Both Poisson rate models use the observed
+presentation count and window duration in each native bin.
+
+```python
+counts = raw[0].sum(0.0, 0.2)
+field = detect_gaussian_rf(counts, polarity="excitatory", min_delta_bic=10, x_period=360)
+save_rf(field, "gaussian_field.npz")
+```
+
+Set `x_period` in the horizontal axis's native units for full-circle recordings.
+Partial fields use the default `None`. ΔBIC is twice the fitted log-likelihood
+gain minus five times the logarithm of the number of observed spatial bins.
+Accepted masks contain the sampled bins inside the fitted half-maximum
+contour. A rejected fit returns an empty mask and center. The
+`manifest["gaussian"]` entry records the score, null rate and fitted parameters.
 
 ## Continuous Gaussian fits from existing detections
 
