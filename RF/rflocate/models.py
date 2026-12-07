@@ -28,6 +28,7 @@ class RFMap(_RFDetectionCompatibility):
     """
 
     _rf_is_batch = False
+    _record_missing_as_zero = True
 
     unit_index: int
     unit_id: int
@@ -44,6 +45,139 @@ class RFMap(_RFDetectionCompatibility):
         repr=False,
         compare=False,
     )
+
+    @classmethod
+    def _from_arrays(
+            cls, *,
+            unit_index: int,
+            unit_id: int,
+            spike_counts: Any,
+            x_positions: Any,
+            y_positions: Any,
+            time_bin_edges_s: Any,
+            presentation_counts: NDArray[np.float64] | None,
+            metadata: Mapping[str, Any],
+            source_path: str | Path,
+    ) -> RFMap:
+        return cls(
+            unit_index=int(unit_index),
+            unit_id=int(unit_id),
+            spike_counts=_readonly_array(spike_counts),
+            x_positions=_readonly_array(x_positions, dtype=float),
+            y_positions=_readonly_array(y_positions, dtype=float),
+            time_bin_edges_s=_readonly_array(time_bin_edges_s, dtype=float),
+            presentation_counts=None if presentation_counts is None else _readonly_array(presentation_counts),
+            metadata=MappingProxyType(deepcopy(dict(metadata))),
+            source_path=Path(source_path),
+        )
+
+    @classmethod
+    def from_array(
+            cls, array: Any,
+            *,
+            start_time: float = 0.0,
+            end_time: float | None = None,
+            time_bin: float | None = None,
+    ) -> RFMap:
+        """Convert a 2-D or 3-D numeric array into one :class:`RFMap`.
+
+        Array axes are ``(y, x)`` or ``(y, x, time)``. A 2-D input is promoted to
+        one time bin. ``start_time``, ``end_time``, and ``time_bin`` are measured
+        in seconds. When neither ``end_time`` nor ``time_bin`` is supplied, the
+        time bins use unit-width index edges. Supplying either one derives the
+        other; supplying both verifies that ``time_bin * n_time_bins`` equals
+        ``end_time - start_time`` within the module's edge tolerance.
+
+        The returned object owns a read-only copy of the input. Spatial positions
+        default to zero-based array indices, and unit identifiers default to zero.
+        """
+
+        try:
+            spike_counts = np.array(array, copy=True)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"Unable to convert array to RFMap: {exc}") from exc
+
+        if spike_counts.ndim not in {2, 3}:
+            raise ValueError(
+                "array must be 2-D (y, x) or 3-D (y, x, time)"
+            )
+        if any(size <= 0 for size in spike_counts.shape):
+            raise ValueError("array dimensions must be positive")
+        if (
+                np.issubdtype(spike_counts.dtype, np.bool_)
+                or not np.issubdtype(spike_counts.dtype, np.number)
+                or np.issubdtype(spike_counts.dtype, np.complexfloating)
+        ):
+            raise ValueError("array values must be real numeric values")
+        if np.any(np.isinf(spike_counts)):
+            raise ValueError("array values must be finite or NaN")
+        if np.any(spike_counts < 0):
+            raise ValueError("array values must be non-negative")
+
+        if spike_counts.ndim == 2:
+            spike_counts = spike_counts[..., np.newaxis]
+        n_y, n_x, n_time_bins = spike_counts.shape
+
+        parsed_start = _number(start_time, "start_time")
+        parsed_end = None if end_time is None else _number(end_time, "end_time")
+        parsed_time_bin = (
+            None if time_bin is None else _number(time_bin, "time_bin")
+        )
+
+        if parsed_time_bin is not None and parsed_time_bin <= 0:
+            raise ValueError("time_bin must be greater than zero")
+
+        if parsed_end is None:
+            effective_time_bin = 1.0 if parsed_time_bin is None else parsed_time_bin
+            parsed_end = parsed_start + effective_time_bin * n_time_bins
+            if not math.isfinite(parsed_end):
+                raise ValueError("derived end_time must be finite")
+        else:
+            duration = parsed_end - parsed_start
+            if not math.isfinite(duration):
+                raise ValueError("end_time - start_time must be finite")
+            if duration <= 0:
+                raise ValueError("end_time must be greater than start_time")
+            if parsed_time_bin is None:
+                effective_time_bin = duration / n_time_bins
+            else:
+                effective_time_bin = parsed_time_bin
+                expected_duration = effective_time_bin * n_time_bins
+                if not math.isclose(
+                        expected_duration,
+                        duration,
+                        rel_tol=0.0,
+                        abs_tol=_EDGE_ATOL_S,
+                ):
+                    raise ValueError(
+                        "time_bin * n_time_bins must equal end_time - start_time; "
+                        f"{effective_time_bin:g} * {n_time_bins} = "
+                        f"{expected_duration:g}, but end_time - start_time = "
+                        f"{duration:g}"
+                    )
+
+        time_bin_edges_s = np.linspace(
+            parsed_start,
+            parsed_end,
+            n_time_bins + 1,
+            dtype=float,
+        )
+        if not np.all(np.diff(time_bin_edges_s) > 0):
+            raise ValueError(
+                "time bin edges are not strictly increasing at float precision"
+            )
+
+        return cls._from_arrays(
+            unit_index=0,
+            unit_id=0,
+            spike_counts=spike_counts,
+            x_positions=np.arange(n_x, dtype=float),
+            y_positions=np.arange(n_y, dtype=float),
+            time_bin_edges_s=time_bin_edges_s,
+            presentation_counts=None,
+            metadata={},
+            source_path=Path("<array>"),
+        )
 
     def __repr__(self) -> str:
         return (
@@ -104,7 +238,7 @@ class RFMap(_RFDetectionCompatibility):
             - np.asarray(other.spike_counts, dtype=np.float64)
         )
 
-        metadata = deepcopy(dict(self.metadata))
+        metadata = dict(self.metadata)
         metadata.update(
             {
                 "operation": "rfmap_subtraction",
@@ -115,7 +249,7 @@ class RFMap(_RFDetectionCompatibility):
             }
         )
 
-        return _make_rf_map(
+        return self._from_arrays(
             unit_index=self.unit_index,
             unit_id=self.unit_id,
             spike_counts=difference,
@@ -285,21 +419,22 @@ class RFMap(_RFDetectionCompatibility):
         if not selected.any():
             values = np.full(values.shape, np.nan)
         presentations = None if self.presentation_counts is None else collapse(self.presentation_counts)
-        metadata = deepcopy(dict(self.metadata))
+        metadata = dict(self.metadata)
         metadata["spatialAggregation"] = {
             "operation": "sum", "retained_axis": axis, "rf_only": rf_only,
-            "missing_as_zero": missing_as_zero,
             "selected_indices": np.flatnonzero(selected).tolist(),
             "x_positions": self.x_positions.tolist(),
             "y_positions": self.y_positions.tolist(),
         }
+        if self._record_missing_as_zero or missing_as_zero:
+            metadata["spatialAggregation"]["missing_as_zero"] = missing_as_zero
         if rf_only:
             metadata["spatialAggregation"]["rf_cache_key"] = detected_rf.get("cache_key")
         if "occupancyTimeSec" in metadata:
             occupancy = np.asarray(metadata["occupancyTimeSec"]).reshape(self.n_y, self.n_x)
             metadata["occupancyTimeSec"] = collapse(occupancy).tolist()
         # Zero denotes the collapsed coordinate, not a physical RF center.
-        return _make_rf_map(
+        return self._from_arrays(
             unit_index=self.unit_index, unit_id=self.unit_id, spike_counts=values,
             x_positions=self.x_positions if axis == "x" else [0.0],
             y_positions=[0.0] if axis == "x" else self.y_positions,
@@ -351,11 +486,11 @@ class RFMap(_RFDetectionCompatibility):
                 raise ValueError("Legacy display-normalized rates require occupancyTimeSec")
             values = values * np.asarray(occupancy).reshape(self.n_y, self.n_x, 1)
         rates = counts_to_rates(values, presentations, self.time_bin_edges_s)
-        metadata = deepcopy(dict(self.metadata))
+        metadata = dict(self.metadata)
         metadata["responseUnits"] = "Hz"
         metadata["responseNormalization"] = RATE_NORMALIZATION
         metadata["presentationCountSource"] = provenance
-        return _make_rf_map(
+        return self._from_arrays(
             unit_index=self.unit_index, unit_id=self.unit_id, spike_counts=rates,
             x_positions=self.x_positions, y_positions=self.y_positions,
             time_bin_edges_s=self.time_bin_edges_s,
@@ -472,7 +607,7 @@ class RFMap(_RFDetectionCompatibility):
             [canonical_start, canonical_stop],
             dtype=float,
         )
-        summed_metadata = deepcopy(dict(self.metadata))
+        summed_metadata = dict(self.metadata)
         summed_metadata["timeAggregation"] = "mean_rate" if mean_rate else "sum"
         if "VSTimeWindow" in summed_metadata:
             summed_metadata["VSTimeWindow"] = [canonical_start, canonical_stop]
@@ -482,11 +617,9 @@ class RFMap(_RFDetectionCompatibility):
                 canonical_stop * 1000.0,
             ]
         if "timeBinWidthMs" in summed_metadata:
-            summed_metadata["timeBinWidthMs"] = (
-                                                        canonical_stop - canonical_start
-                                                ) * 1000.0
+            summed_metadata["timeBinWidthMs"] = (canonical_stop - canonical_start) * 1000.0
 
-        return _make_rf_map(
+        return self._from_arrays(
             unit_index=self.unit_index,
             unit_id=self.unit_id,
             spike_counts=summed_counts,
@@ -502,6 +635,7 @@ class RFMap(_RFDetectionCompatibility):
 class RFMapList(_RFDetectionCompatibility, Sequence[RFMap]):
     """Ordered per-unit RFMaps with numeric-string unit-ID lookup."""
 
+    map_type = RFMap
     _rf_is_batch = True
 
     __slots__ = (
@@ -632,7 +766,7 @@ class RFMapList(_RFDetectionCompatibility, Sequence[RFMap]):
                 desc="Sum",
                 unit="unit",
             )
-        return RFMapList(
+        return type(self)(
             [rf_map.sum(earlier_s, later_s) for rf_map in maps],
             self.source_path,
         )
@@ -644,7 +778,7 @@ class RFMapList(_RFDetectionCompatibility, Sequence[RFMap]):
         maps = tqdm(self._maps, desc="Mean rate", unit="unit") if _bool_value(
             show_progress, "show_progress",
         ) else self._maps
-        return RFMapList([item.mean_rate(earlier_s, later_s) for item in maps], self.source_path)
+        return type(self)([item.mean_rate(earlier_s, later_s) for item in maps], self.source_path)
 
     def to_firing_rate(
         self, *, presentation_counts: Any | None = None,
@@ -667,8 +801,8 @@ class RFMapList(_RFDetectionCompatibility, Sequence[RFMap]):
                     metadata = deepcopy(dict(converted.metadata))
                     metadata["presentationCountSource"] = deepcopy(first.metadata["presentationCountSource"])
                     maps.append(replace(converted, metadata=MappingProxyType(metadata)))
-                return RFMapList(maps, self.source_path)
-        return RFMapList(
+                return type(self)(maps, self.source_path)
+        return type(self)(
             [item.to_firing_rate(presentation_counts=presentation_counts,
                                  reconstruct_presentations=reconstruct) for item in self],
             self.source_path,
@@ -683,7 +817,7 @@ class RFMapList(_RFDetectionCompatibility, Sequence[RFMap]):
         missing_as_zero: bool = False,
     ) -> RFMapList:
         """Sum each unit's spatial rows/columns, matching detected RFs by ID."""
-        return RFMapList(
+        return type(self)(
             [item.sum_to_1d(axis, rf_only=rf_only, detected_rf=detected_rf,
                             missing_as_zero=missing_as_zero) for item in self],
             self.source_path,
@@ -722,135 +856,4 @@ class RFMapList(_RFDetectionCompatibility, Sequence[RFMap]):
         )
 
 
-def _make_rf_map(
-        *,
-        unit_index: int,
-        unit_id: int,
-        spike_counts: Any,
-        x_positions: Any,
-        y_positions: Any,
-        time_bin_edges_s: Any,
-        presentation_counts: NDArray[np.float64] | None,
-        metadata: Mapping[str, Any],
-        source_path: str | Path,
-) -> RFMap:
-    return RFMap(
-        unit_index=int(unit_index),
-        unit_id=int(unit_id),
-        spike_counts=_readonly_array(spike_counts),
-        x_positions=_readonly_array(x_positions, dtype=float),
-        y_positions=_readonly_array(y_positions, dtype=float),
-        time_bin_edges_s=_readonly_array(time_bin_edges_s, dtype=float),
-        presentation_counts=None if presentation_counts is None else _readonly_array(presentation_counts),
-        metadata=MappingProxyType(deepcopy(dict(metadata))),
-        source_path=Path(source_path),
-    )
-
-
-
-def asrfmap(
-        array: Any,
-        *,
-        start_time: float = 0.0,
-        end_time: float | None = None,
-        time_bin: float | None = None,
-) -> RFMap:
-    """Convert a 2-D or 3-D numeric array into one :class:`RFMap`.
-
-    Array axes are ``(y, x)`` or ``(y, x, time)``. A 2-D input is promoted to
-    one time bin. ``start_time``, ``end_time``, and ``time_bin`` are measured
-    in seconds. When neither ``end_time`` nor ``time_bin`` is supplied, the
-    time bins use unit-width index edges. Supplying either one derives the
-    other; supplying both verifies that ``time_bin * n_time_bins`` equals
-    ``end_time - start_time`` within the module's edge tolerance.
-
-    The returned object owns a read-only copy of the input. Spatial positions
-    default to zero-based array indices, and unit identifiers default to zero.
-    """
-
-    try:
-        spike_counts = np.array(array, copy=True)
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError(f"Unable to convert array to RFMap: {exc}") from exc
-
-    if spike_counts.ndim not in {2, 3}:
-        raise ValueError(
-            "array must be 2-D (y, x) or 3-D (y, x, time)"
-        )
-    if any(size <= 0 for size in spike_counts.shape):
-        raise ValueError("array dimensions must be positive")
-    if (
-            np.issubdtype(spike_counts.dtype, np.bool_)
-            or not np.issubdtype(spike_counts.dtype, np.number)
-            or np.issubdtype(spike_counts.dtype, np.complexfloating)
-    ):
-        raise ValueError("array values must be real numeric values")
-    if np.any(np.isinf(spike_counts)):
-        raise ValueError("array values must be finite or NaN")
-    if np.any(spike_counts < 0):
-        raise ValueError("array values must be non-negative")
-
-    if spike_counts.ndim == 2:
-        spike_counts = spike_counts[..., np.newaxis]
-    n_y, n_x, n_time_bins = spike_counts.shape
-
-    parsed_start = _number(start_time, "start_time")
-    parsed_end = None if end_time is None else _number(end_time, "end_time")
-    parsed_time_bin = (
-        None if time_bin is None else _number(time_bin, "time_bin")
-    )
-
-    if parsed_time_bin is not None and parsed_time_bin <= 0:
-        raise ValueError("time_bin must be greater than zero")
-
-    if parsed_end is None:
-        effective_time_bin = 1.0 if parsed_time_bin is None else parsed_time_bin
-        parsed_end = parsed_start + effective_time_bin * n_time_bins
-        if not math.isfinite(parsed_end):
-            raise ValueError("derived end_time must be finite")
-    else:
-        duration = parsed_end - parsed_start
-        if not math.isfinite(duration):
-            raise ValueError("end_time - start_time must be finite")
-        if duration <= 0:
-            raise ValueError("end_time must be greater than start_time")
-        if parsed_time_bin is None:
-            effective_time_bin = duration / n_time_bins
-        else:
-            effective_time_bin = parsed_time_bin
-            expected_duration = effective_time_bin * n_time_bins
-            if not math.isclose(
-                    expected_duration,
-                    duration,
-                    rel_tol=0.0,
-                    abs_tol=_EDGE_ATOL_S,
-            ):
-                raise ValueError(
-                    "time_bin * n_time_bins must equal end_time - start_time; "
-                    f"{effective_time_bin:g} * {n_time_bins} = "
-                    f"{expected_duration:g}, but end_time - start_time = "
-                    f"{duration:g}"
-                )
-
-    time_bin_edges_s = np.linspace(
-        parsed_start,
-        parsed_end,
-        n_time_bins + 1,
-        dtype=float,
-    )
-    if not np.all(np.diff(time_bin_edges_s) > 0):
-        raise ValueError(
-            "time bin edges are not strictly increasing at float precision"
-        )
-
-    return _make_rf_map(
-        unit_index=0,
-        unit_id=0,
-        spike_counts=spike_counts,
-        x_positions=np.arange(n_x, dtype=float),
-        y_positions=np.arange(n_y, dtype=float),
-        time_bin_edges_s=time_bin_edges_s,
-        presentation_counts=None,
-        metadata={},
-        source_path=Path("<array>"),
-    )
+asrfmap = RFMap.from_array

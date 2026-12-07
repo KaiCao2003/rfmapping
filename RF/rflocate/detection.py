@@ -45,6 +45,7 @@ def _center_only_mask(
         alternative: str,
         wrap_x: bool,
         show_progress: bool,
+        label_regions=_label_sections,
 ) -> NDArray[np.uint8]:
     """Select one response-weighted grid bin per final RF section."""
 
@@ -83,8 +84,7 @@ def _center_only_mask(
                 response_batch[unit_index] - null_batch[unit_index]
         )
         effect = np.where(np.isfinite(effect), np.maximum(effect, 0.0), 0.0)
-        # Merge only the final, filtered mask. Dropped bins cannot bridge sections.
-        labels, masses = _label_sections(effect, unit_mask, wrap_x=wrap_x)
+        labels, masses = label_regions(effect, unit_mask, wrap_x=wrap_x)
         for label in range(1, masses.size + 1):
             candidate_flat = np.flatnonzero(labels == label)
             candidate_y, candidate_x = np.unravel_index(
@@ -246,24 +246,25 @@ def _rf_detection_parameters(
         is_shuffle: bool,
         drop_bins: int,
         options: Mapping[str, Any],
+        defaults: Mapping[str, Any] = _RF_DETECTION_OPTION_DEFAULTS,
 ) -> dict[str, Any]:
-    unknown = sorted(set(options).difference(_RF_DETECTION_OPTION_DEFAULTS))
+    unknown = sorted(set(options).difference(defaults))
     if unknown:
         labels = ", ".join(repr(name) for name in unknown)
         raise TypeError(f"unexpected RF detection option(s): {labels}")
 
     _bounded_integer(
-        options.get("batch_size", _RF_DETECTION_OPTION_DEFAULTS["batch_size"]),
+        options.get("batch_size", defaults["batch_size"]),
         "batch_size",
         minimum=1,
     )
-    n_jobs = options.get("n_jobs", _RF_DETECTION_OPTION_DEFAULTS["n_jobs"])
+    n_jobs = options.get("n_jobs", defaults["n_jobs"])
     if n_jobs is not None:
         _bounded_integer(n_jobs, "n_jobs", minimum=1)
 
     parameters = {
         name: _json_scalar(options.get(name, default))
-        for name, default in _RF_DETECTION_OPTION_DEFAULTS.items()
+        for name, default in defaults.items()
         if name not in _RF_RESULT_EXECUTION_OPTIONS
     }
     parameters["is_shuffle"] = is_shuffle
@@ -367,7 +368,7 @@ def _rf_detection_inputs(
     """Prepare aligned detector inputs without computing or caching results."""
     if run_shuffle:
         if trials is None:
-            raise ValueError("trials are required for shuffle detection")
+            raise ValueError("trials are required for shuffle detection (is_shuffle=True)")
         aligned = _aligned_trial_mapping(trials, maps)
         if collapse_axis is not None:
             positions = np.asarray(aligned["position_ids"])
@@ -433,6 +434,7 @@ def _compute_rf_output(
         options: Mapping[str, Any],
         show_progress: bool,
         center_progress: bool,
+        label_regions=_label_sections,
 ) -> tuple[NDArray[np.uint8], NDArray[np.uint8]]:
     """Compute masks and centers from prepared inputs; perform no persistence."""
     if exclude_zero_bins:
@@ -459,7 +461,7 @@ def _compute_rf_output(
             mask[unit_index] = np.asarray(result["final_mask"]).reshape(aligned["shape"])
             center[unit_index] = _center_only_mask(
                 result,
-                alternative=parameters["alternative"],
+                label_regions=label_regions, alternative=parameters["alternative"],
                 wrap_x=bool(parameters["wrap_x"]),
                 show_progress=False,
             ).reshape(aligned["shape"])
@@ -480,7 +482,7 @@ def _compute_rf_output(
         center = _readonly_array(
             _center_only_mask(
                 result,
-                alternative=parameters["alternative"],
+                label_regions=label_regions, alternative=parameters["alternative"],
                 wrap_x=bool(parameters["wrap_x"]),
                 show_progress=center_progress,
             ),
@@ -647,123 +649,6 @@ def _rf_output_arrays(
             cache_key=result_key,
         )
     return mask, center
-
-
-
-def _legacy_rf_2d(
-        self,
-        trials: Mapping[str, Any] | None = None,
-        *,
-        rf_type: str = "excitatory",
-        is_shuffle: bool = False,
-        drop_bins: int = 2,
-        is_center: bool = False,
-        result_path: str | Path | None = None,
-        show_progress: bool = True,
-        **options: Any,
-) -> NDArray[np.uint8]:
-    """Return the final 2-D RF mask or its discrete weighted center.
-
-    ``rf_type="inhibitory"`` selects spatially decreased responses instead
-    of the default increased responses. An explicit ``alternative``
-    overrides ``rf_type`` for compatibility with existing calls.
-    ``is_center=False`` returns the complete mask; ``True`` returns one
-    response-weighted bin for each RF section (including one-bin gaps). A ``.npz``
-    ``result_path`` persists both views, so switching ``is_center`` later
-    does not repeat detection.  ``drop_bins`` is used only by exploratory
-    ``is_shuffle=False`` runs and removes connected components whose size
-    is less than or equal to the cutoff.
-    ``exclude_zero_bins=True`` additionally omits missing and zero responses
-    from each unit's spatial mean, SD, and candidate mask. Batch results
-    retain a leading unit axis; single-unit results have shape ``(y, x)``.
-    """
-
-    center_only = _bool_value(is_center, "is_center")
-    progress = _bool_value(show_progress, "show_progress")
-    mask, center = _rf_output_arrays(
-        cache=self._rf_result_cache,
-        maps=self._rf_input_maps,
-        is_batch=self._rf_is_batch,
-        trials=trials,
-        detect=self._detect_rf,
-        rf_type=rf_type,
-        is_shuffle=is_shuffle,
-        drop_bins=drop_bins,
-        result_path=result_path,
-        show_progress=progress,
-        center_progress=progress and center_only,
-        options=options,
-    )
-    return center if center_only else mask
-
-
-def _legacy_rf_1d(
-        self,
-        trials: Mapping[str, Any] | None = None,
-        axis: str = "x",
-        *,
-        collapse_from_2d: bool = False,
-        detected_rf: Mapping[str, Any] | None = None,
-        rf_type: str = "excitatory",
-        is_shuffle: bool = False,
-        drop_bins: int = 2,
-        is_center: bool = False,
-        result_path: str | Path | None = None,
-        show_progress: bool = True,
-        **options: Any,
-) -> NDArray[np.uint8]:
-    """Detect RF after summing responses onto x or y (default: mean + 1 SD).
-
-    ``collapse_from_2d=True`` purely projects the supplied ``detected_rf``
-    result, loaded with ``read_rf_result``. It never starts detection or
-    saves a result. Use ``sum_to_1d`` to aggregate response values instead.
-    ``rf_type="inhibitory"`` selects decreased responses (mean - 0.75 SD).
-    An explicit ``alternative`` overrides ``rf_type``.
-    ``exclude_zero_bins=True`` filters missing and zero responses after
-    summing onto the requested axis. Batch results retain a leading unit axis.
-    """
-
-    normalized_axis = _axis_name(axis)
-    if _bool_value(collapse_from_2d, "collapse_from_2d"):
-        from .results import _rf_result_for_map
-
-        if detected_rf is None:
-            raise ValueError("collapse_from_2d=True requires a loaded detected_rf result")
-        if trials is not None or is_shuffle or result_path is not None or options:
-            raise ValueError("projecting detected_rf does not accept detection or saving options")
-        center_only = _bool_value(is_center, "is_center")
-        matrices = [
-            _rf_result_for_map(detected_rf, item, center_only=center_only)
-            for item in self._rf_input_maps
-        ]
-        matrix = np.stack(matrices) if self._rf_is_batch else matrices[0]
-    else:
-        if detected_rf is not None:
-            raise ValueError("detected_rf requires collapse_from_2d=True")
-        center_only = _bool_value(is_center, "is_center")
-        progress = _bool_value(show_progress, "show_progress")
-        options.setdefault("cluster_forming_z", 0.75 if rf_type == "inhibitory" else 1.0)
-        mask, center = _rf_output_arrays(
-            cache=self._rf_result_cache,
-            maps=self._rf_input_maps,
-            is_batch=self._rf_is_batch,
-            trials=trials,
-            detect=self._detect_rf,
-            rf_type=rf_type,
-            is_shuffle=is_shuffle,
-            drop_bins=drop_bins,
-            result_path=result_path,
-            show_progress=progress,
-            center_progress=progress and center_only,
-            options=options,
-            collapse_axis=normalized_axis,
-        )
-        matrix = center if center_only else mask
-    collapsed_axis = (0 if normalized_axis == "x" else 1) + int(self._rf_is_batch)
-    return _readonly_array(
-        np.any(matrix != 0, axis=collapsed_axis),
-        dtype=np.uint8,
-    )
 
 
 

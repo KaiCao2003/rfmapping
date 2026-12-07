@@ -9,9 +9,12 @@ parameters make this implementation's discretization explicit.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
+from functools import cached_property
 
 import numpy as np
 import pandas as pd
+import pynapple as nap
 from scipy import signal
 from scipy.stats import false_discovery_control
 
@@ -28,65 +31,113 @@ _THETA_SUMMARY_DTYPES = {
 }
 
 
+def prepare_local_theta(lfp_channels, moving_intervals_s):
+    """Filter each physical LFP once, retaining its clock, phase QC and plot preview."""
+    for channel, lfp in lfp_channels:
+        phase = extract_theta_phase(lfp["times_s"], lfp["voltage_uv"], sample_rate_hz=lfp["sample_rate_hz"])
+        preview = summarize_lfp_reference(lfp, phase, moving_intervals_s)
+        preview["source"] = lfp["metadata"]
+        yield channel, phase, preview
+
+
 def analyze_theta_units(
     spikes_by_unit, theta, *, tracking_intervals_s, moving_intervals_s,
-    min_spikes_exclusive=100, spatial_coverage=1.,
-    min_spatial_coverage_exclusive=.80,
+    min_spikes_exclusive=100, spatial_coverage=1., min_spatial_coverage_exclusive=.80,
+    peak_channels=None,
 ):
-    """Analyze already movement-selected spikes, independently of CB/CD tuning.
+    """Analyze movement-selected spikes and apply BH over all assessed units in the run.
 
-    Tracking intervals bound time ACG pairs, while movement intervals condition
-    phase occupancy. The optional coverage gate retains the original paper
-    eligibility rule without needing center-cell results. Below-coverage units
-    retain descriptive measurements and nullable classification labels.
+    For local LFP, pass the iterator from prepare_local_theta and the unit-to-electrode
+    mapping. A single extract_theta_phase result selects the shared-reference analysis.
     """
     coverage_pass = spatial_coverage > min_spatial_coverage_exclusive
-    unit_results, rows = {}, []
-    for unit, moving in spikes_by_unit.items():
-        row = dict(
-            unit_id=unit, n_moving_spikes=len(moving),
-            paper_eligible=len(moving) > min_spikes_exclusive and coverage_pass,
-            theta_index=np.nan, peak_frequency_hz=np.nan,
-            is_theta_rhythmic=pd.NA,
-            mean_vector_length=np.nan, preferred_phase_rad=np.nan,
-            rayleigh_p=np.nan, rayleigh_q_bh=np.nan,
-            is_phase_locked=pd.NA, precession_candidate=pd.NA,
-            phase_precession_index=np.nan, peak_frequency_per_cycle=np.nan,
-            n_phase_spikes=0,
-            rhythmicity_status="not_assessed", phase_locking_status="not_assessed",
-            precession_status="not_assessed", theta_status="insufficient_spikes",
-        )
-        rows.append(row)
-        if len(moving) <= min_spikes_exclusive:
-            continue
+    rows, groups, features = {}, {}, {}
+    for unit, spikes in spikes_by_unit.items():
+        enough_spikes = len(spikes) > min_spikes_exclusive
+        rows[unit] = _theta_row(unit, len(spikes), enough_spikes and coverage_pass)
+        if enough_spikes:
+            channel = None if peak_channels is None else peak_channels[unit]
+            groups.setdefault(channel, []).append(unit)
 
-        rhythm = theta_rhythmicity(moving, tracking_intervals_s)
-        lock = phase_locking(moving, theta, exposure_intervals_s=moving_intervals_s)
-        precession = phase_precession(moving, theta)
-        unit_results[unit] = dict(
-            rhythmicity=rhythm, phase_locking=lock, phase_precession=precession,
-        )
-        row.update(
-            theta_index=rhythm["theta_index"], peak_frequency_hz=rhythm["peak_frequency_hz"],
-            mean_vector_length=lock["mean_vector_length"],
-            preferred_phase_rad=lock["preferred_phase_rad"], rayleigh_p=lock["rayleigh_p"],
-            phase_precession_index=precession["phase_precession_index"],
-            peak_frequency_per_cycle=precession["peak_frequency_per_cycle"],
-            n_phase_spikes=lock["n_spikes"],
-            rhythmicity_status="computed" if np.isfinite(rhythm["theta_index"]) else "no_acg_pairs",
-            phase_locking_status="computed" if lock["n_spikes"] > min_spikes_exclusive else "insufficient_phase_spikes",
-            precession_status="computed" if precession["eligible"] else "insufficient_phase_acg_support",
-            theta_status="computed" if coverage_pass else "descriptive_only_insufficient_spatial_coverage",
-        )
-        if row["paper_eligible"] and np.isfinite(rhythm["theta_index"]):
-            row["is_theta_rhythmic"] = rhythm["is_theta_rhythmic"]
-        if row["paper_eligible"] and lock["n_spikes"] > min_spikes_exclusive:
-            row["is_phase_locked"] = lock["is_phase_locked"]
-            if precession["eligible"]:
-                row["precession_candidate"] = precession["precession_candidate"]
+    references = ((None, theta, None),) if peak_channels is None else theta
+    previews, channel_qc = {}, {}
+    exposure = _intervals(moving_intervals_s)
+    for channel, phase, preview in references:
+        if peak_channels is not None:
+            previews[str(channel)] = preview
+            channel_qc[str(channel)] = dict(filter_parameters=phase["parameters"], phase_qc=phase["phase_qc"])
+        units = groups.pop(channel, [])
+        if units:
+            support = _theta_support(phase)
+            edges, occupancy = _phase_exposure(support, exposure, 18)
+            for unit in units:
+                features[unit] = _measure_theta_unit(
+                    spikes_by_unit[unit], tracking_intervals_s, support, exposure, edges, occupancy,
+                    rows[unit], min_spikes_exclusive,
+                )
+    if groups:
+        raise ValueError(f"Missing LFP references for assessed peak channels {list(groups)}")
 
-    # Keep a complete, typed table when no good units were supplied. Preserve
-    # native unit-ID types for populated tables instead of coercing IDs to text.
+    summary = _theta_summary(rows.values())
+    metadata = dict(
+        movement_support="explicit movement-selected spikes and exposure intervals",
+        precession_support="moving spikes paired within continuous LFP runs",
+        acg_support="movement-filtered spikes paired across speed dips, within continuous tracked support",
+        classification_scope=(
+            f"NA if <={min_spikes_exclusive} movement spikes or spatial coverage "
+            f"<={min_spatial_coverage_exclusive:.0%}"
+        ),
+        min_spikes_exclusive=min_spikes_exclusive, spatial_coverage=float(spatial_coverage),
+        min_spatial_coverage_exclusive=min_spatial_coverage_exclusive,
+        phase_alpha=.01, phase_multiple_testing="Benjamini-Hochberg across assessed units",
+        exact_published_numerical_replication=False,
+    )
+    if peak_channels is None:
+        metadata.update(filter_parameters=theta["parameters"], phase_qc=theta["phase_qc"])
+        return dict(summary=summary, units=features, metadata=metadata)
+    summary.insert(1, "peak_channel", summary["unit_id"].map(peak_channels).astype("Int64"))
+    metadata.update(reference_scope="unit_peak_channel", channel_qc=channel_qc)
+    return dict(summary=summary, units=features, metadata=metadata, lfp_reference={"by_channel": previews})
+
+
+def _theta_row(unit, n_spikes, eligible):
+    return dict(
+        unit_id=unit, n_moving_spikes=n_spikes, paper_eligible=eligible,
+        theta_index=np.nan, peak_frequency_hz=np.nan, is_theta_rhythmic=pd.NA,
+        mean_vector_length=np.nan, preferred_phase_rad=np.nan, rayleigh_p=np.nan, rayleigh_q_bh=np.nan,
+        is_phase_locked=pd.NA, precession_candidate=pd.NA, phase_precession_index=np.nan,
+        peak_frequency_per_cycle=np.nan, n_phase_spikes=0, rhythmicity_status="not_assessed",
+        phase_locking_status="not_assessed", precession_status="not_assessed", theta_status="insufficient_spikes",
+    )
+
+
+def _measure_theta_unit(moving, tracking, support, exposure, edges, occupancy, row, min_spikes):
+    spikes = _spikes(moving)
+    rhythm = theta_rhythmicity(spikes, tracking)
+    lock = _phase_locking(spikes, support.sample(spikes), exposure, edges, occupancy, .01)
+    precession = phase_precession(spikes, support)
+    row.update(
+        theta_index=rhythm["theta_index"], peak_frequency_hz=rhythm["peak_frequency_hz"],
+        mean_vector_length=lock["mean_vector_length"],
+        preferred_phase_rad=lock["preferred_phase_rad"], rayleigh_p=lock["rayleigh_p"],
+        phase_precession_index=precession["phase_precession_index"],
+        peak_frequency_per_cycle=precession["peak_frequency_per_cycle"],
+        n_phase_spikes=lock["n_spikes"],
+        rhythmicity_status="computed" if np.isfinite(rhythm["theta_index"]) else "no_acg_pairs",
+        phase_locking_status="computed" if lock["n_spikes"] > min_spikes else "insufficient_phase_spikes",
+        precession_status="computed" if precession["eligible"] else "insufficient_phase_acg_support",
+        theta_status="computed" if row["paper_eligible"] else "descriptive_only_insufficient_spatial_coverage",
+    )
+    if row["paper_eligible"] and np.isfinite(rhythm["theta_index"]):
+        row["is_theta_rhythmic"] = rhythm["is_theta_rhythmic"]
+    if row["paper_eligible"] and lock["n_spikes"] > min_spikes:
+        row["is_phase_locked"] = lock["is_phase_locked"]
+        if precession["eligible"]:
+            row["precession_candidate"] = precession["precession_candidate"]
+    return dict(rhythmicity=rhythm, phase_locking=lock, phase_precession=precession)
+
+
+def _theta_summary(rows):
     summary = pd.DataFrame(rows, columns=list(_THETA_SUMMARY_DTYPES)).astype({
         name: dtype for name, dtype in _THETA_SUMMARY_DTYPES.items() if name != "unit_id"
     }).set_index("unit_id", drop=False)
@@ -95,24 +146,7 @@ def analyze_theta_units(
         summary.loc[assessed, "rayleigh_q_bh"] = false_discovery_control(
             summary.loc[assessed, "rayleigh_p"].to_numpy(), method="bh",
         )
-    return dict(
-        summary=summary, units=unit_results,
-        metadata=dict(
-            filter_parameters=theta["parameters"], phase_qc=theta["phase_qc"],
-            movement_support="explicit movement-selected spikes and exposure intervals",
-            precession_support="moving spikes paired within continuous LFP runs",
-            acg_support="movement-filtered spikes paired across speed dips, within continuous tracked support",
-            classification_scope=(
-                f"NA if <={min_spikes_exclusive} movement spikes or spatial coverage "
-                f"<={min_spatial_coverage_exclusive:.0%}"
-            ),
-            min_spikes_exclusive=min_spikes_exclusive,
-            spatial_coverage=float(spatial_coverage),
-            min_spatial_coverage_exclusive=min_spatial_coverage_exclusive,
-            phase_alpha=.01, phase_multiple_testing="Benjamini-Hochberg across assessed units",
-            exact_published_numerical_replication=False,
-        ),
-    )
+    return summary
 
 
 def _spikes(values):
@@ -334,7 +368,8 @@ def extract_theta_phase(
             # angle is numerical noise, not a measured oscillatory phase.
             continue
         local = signal.sosfiltfilt(sos, source, padlen=padlen)
-        analytic = signal.hilbert(local)
+        # Pynapple transforms one continuous LFP run at a time.
+        analytic = nap.apply_hilbert_transform(nap.Tsd(t=times[start:stop], d=local)).values
         filtered[start:stop] = local
         local_amplitude = np.abs(analytic)
         amplitude_ok = np.isfinite(local_amplitude) & (local_amplitude > floor)
@@ -432,37 +467,107 @@ def summarize_lfp_reference(lfp, theta, moving_intervals_s):
     )
 
 
-def _theta_arrays(theta: Mapping):
+@dataclass
+class _ThetaSupport:
+    times: np.ndarray
+    phase: np.ndarray
+    blocks: list
+
+    @cached_property
+    def monotonic(self):
+        return all(np.all(np.diff(self.phase[block]) > 0) for _, block in self.blocks)
+
+    @cached_property
+    def phase_series(self):
+        epochs = nap.IntervalSet(
+            start=[self.times[block.start] for _, block in self.blocks],
+            end=[self.times[block.stop - 1] for _, block in self.blocks],
+        )
+        return nap.Tsd(t=self.times, d=self.phase, time_support=epochs)
+
+    def sample(self, spikes):
+        # Interpolate coincident spikes once, including duplicates at the end of an epoch.
+        times, inverse = np.unique(spikes, return_inverse=True)
+        phases = np.full(len(times), np.nan)
+        ids = np.full(len(times), -1, dtype=np.int64)
+        if self.blocks and len(times):
+            epochs = self.phase_series.time_support
+            events = nap.Tsd(t=times, d=np.arange(len(times)), time_support=epochs)
+            if len(events):
+                phases[events.values] = self.phase_series.interpolate(events).values
+                labels = np.asarray([segment_id for segment_id, _ in self.blocks])
+                ids[events.values] = labels[epochs.in_interval(events).astype(int)]
+        phases, ids = phases[inverse], ids[inverse]
+        return dict(phase_rad=(phases + np.pi) % (2 * np.pi) - np.pi,
+                    unwrapped_phase_rad=phases, segment_id=ids, valid_mask=ids >= 0)
+
+
+def _theta_support(theta):
+    if isinstance(theta, _ThetaSupport):
+        return theta
     times = np.asarray(theta["times_s"], dtype=float)
-    unwrapped = np.asarray(theta["unwrapped_phase_rad"], dtype=float)
+    phase = np.asarray(theta["unwrapped_phase_rad"], dtype=float)
     ids = np.asarray(theta["segment_id"])
-    if (times.ndim != 1 or unwrapped.shape != times.shape or ids.shape != times.shape
+    if (times.ndim != 1 or phase.shape != times.shape or ids.shape != times.shape
             or ids.dtype.kind not in "iu" or not np.all(np.isfinite(times))
             or np.any(np.diff(times) <= 0) or np.any(ids < -1)
-            or not np.all(np.isfinite(unwrapped[ids >= 0]))):
+            or not np.all(np.isfinite(phase[ids >= 0]))):
         raise ValueError("Theta requires aligned increasing times, finite valid phases, and integer segment IDs.")
-    blocks = []
-    for segment_id in np.unique(ids[ids >= 0]):
-        indices = np.flatnonzero(ids == segment_id)
-        if len(indices) < 2 or np.any(np.diff(indices) != 1):
-            raise ValueError("Each theta segment must be one contiguous run of at least two samples.")
-        blocks.append((int(segment_id), indices))
-    return times, unwrapped, ids, blocks
+    bounds = np.r_[0, np.flatnonzero(ids[1:] != ids[:-1]) + 1, len(ids)]
+    blocks = [(int(ids[a]), slice(a, b)) for a, b in zip(bounds[:-1], bounds[1:])
+              if b > a and ids[a] >= 0]
+    if len({label for label, _ in blocks}) != len(blocks) or any(
+            block.stop - block.start < 2 for _, block in blocks):
+        raise ValueError("Each theta segment must be one contiguous run of at least two samples.")
+    return _ThetaSupport(times, phase, blocks)
 
 
 def sample_theta_phase(spike_times_s, theta: Mapping):
     """Interpolate unwrapped phase inside each valid run, never across a gap."""
-    spikes = _spikes(spike_times_s)
-    times, unwrapped, _, blocks = _theta_arrays(theta)
-    phases = np.full(len(spikes), np.nan)
-    segment_ids = np.full(len(spikes), -1, dtype=np.int64)
-    for segment_id, indices in blocks:
-        selected = (spikes >= times[indices[0]]) & (spikes <= times[indices[-1]])
-        phases[selected] = np.interp(spikes[selected], times[indices], unwrapped[indices])
-        segment_ids[selected] = segment_id
-    return dict(phase_rad=(phases + np.pi) % (2 * np.pi) - np.pi,
-                unwrapped_phase_rad=phases, segment_id=segment_ids,
-                valid_mask=segment_ids >= 0)
+    return _theta_support(theta).sample(_spikes(spike_times_s))
+
+
+def _accumulate_phase_exposure(occupancy, times, phase):
+    """Divide each observed sample interval across the bins its linearly interpolated phase visits."""
+    bins = len(occupancy)
+    coordinate = (phase + np.pi) * (bins / (2 * np.pi))
+    low = np.minimum(coordinate[:-1], coordinate[1:])
+    high = np.maximum(coordinate[:-1], coordinate[1:])
+    first, last = np.floor(low).astype(np.int64), np.floor(high).astype(np.int64)
+    duration = np.diff(times)
+    same = first == last
+    occupancy += np.bincount(first[same] % bins, weights=duration[same], minlength=bins)
+
+    cross = ~same
+    first, last = first[cross], last[cross]
+    seconds_per_bin = duration[cross] / (high[cross] - low[cross])
+    occupancy += np.bincount(first % bins, weights=(first + 1 - low[cross]) * seconds_per_bin, minlength=bins)
+    occupancy += np.bincount(last % bins, weights=(high[cross] - last) * seconds_per_bin, minlength=bins)
+    # The usual 1 kHz theta interval crosses at most one edge. Coarser samples can span complete bins.
+    for offset in range(1, int(np.max(last - first, initial=0))):
+        covered = first + offset < last
+        occupancy += np.bincount((first[covered] + offset) % bins, weights=seconds_per_bin[covered], minlength=bins)
+
+
+def _phase_exposure(support, exposure, bins):
+    """Clip movement intervals to each continuous LFP segment before integrating phase."""
+    if not isinstance(bins, (int, np.integer)) or bins < 3:
+        raise ValueError("n_phase_bins must be an integer >= 3.")
+    occupancy = np.zeros(bins)
+    for _, block in support.blocks:
+        times, phase = support.times[block], support.phase[block]
+        if exposure is None:
+            _accumulate_phase_exposure(occupancy, times, phase)
+            continue
+        overlapping = exposure[exposure[:, 1].searchsorted(times[0], side="right"):
+                               exposure[:, 0].searchsorted(times[-1])]
+        for begin, end in overlapping:
+            begin, end = max(begin, times[0]), min(end, times[-1])
+            first, stop = times.searchsorted(begin, side="right"), times.searchsorted(end)
+            endpoints = np.interp([begin, end], times, phase)
+            _accumulate_phase_exposure(occupancy, np.r_[begin, times[first:stop], end],
+                                      np.r_[endpoints[0], phase[first:stop], endpoints[1]])
+    return np.linspace(-np.pi, np.pi, bins + 1), occupancy
 
 
 def phase_locking(spike_times_s, theta: Mapping, *, n_phase_bins=18, p_threshold=.01,
@@ -477,13 +582,16 @@ def phase_locking(spike_times_s, theta: Mapping, *, n_phase_bins=18, p_threshold
     Supply movement exposure intervals to condition BOTH spike statistics and
     occupancy on movement. Omission uses every valid LFP support interval.
     """
-    if not isinstance(n_phase_bins, (int, np.integer)) or n_phase_bins < 3:
-        raise ValueError("n_phase_bins must be an integer >= 3.")
-    if not 0 < p_threshold < 1:
-        raise ValueError("p_threshold must lie between 0 and 1.")
+    support = _theta_support(theta)
+    intervals = None if exposure_intervals_s is None else _intervals(exposure_intervals_s)
+    edges, occupancy = _phase_exposure(support, intervals, n_phase_bins)
     spikes = _spikes(spike_times_s)
-    sampled = sample_theta_phase(spikes, theta)
-    exposure = None if exposure_intervals_s is None else _intervals(exposure_intervals_s)
+    return _phase_locking(spikes, support.sample(spikes), intervals, edges, occupancy, p_threshold)
+
+
+def _phase_locking(spikes, sampled, exposure, edges, occupancy, p_threshold):
+    if not 0 < p_threshold < 1:
+        raise ValueError("p_threshold must be between 0 and 1.")
     if exposure is not None:
         if len(exposure):
             interval_ids = np.searchsorted(exposure[:, 0], spikes, side="right") - 1
@@ -503,42 +611,20 @@ def phase_locking(spike_times_s, theta: Mapping, *, n_phase_bins=18, p_threshold
                                          - (1 + 2 * n)), 0., 1.))
     else:
         rayleigh_p = np.nan
-    times, unwrapped, _, blocks = _theta_arrays(theta)
-    edges = np.linspace(-np.pi, np.pi, n_phase_bins + 1)
-    occupancy = np.zeros(n_phase_bins)
-    def cumulative_exposure(query):
-        if not len(exposure):
-            return np.zeros_like(query)
-        duration = exposure[:, 1] - exposure[:, 0]
-        prefix = np.r_[0., np.cumsum(duration)]
-        ids = np.searchsorted(exposure[:, 0], query, side="right") - 1
-        clipped_ids = np.maximum(ids, 0)
-        result = prefix[clipped_ids] + np.clip(
-            query - exposure[clipped_ids, 0], 0., duration[clipped_ids],
-        )
-        return np.where(ids >= 0, result, 0.)
-    for _, indices in blocks:
-        # Each observed time interval contributes exactly once. Midpoint phase
-        # approximates its bin assignment at the supplied LFP sampling rate.
-        midpoint = (unwrapped[indices[:-1]] + unwrapped[indices[1:]]) / 2
-        midpoint = (midpoint + np.pi) % (2 * np.pi) - np.pi
-        weights = (np.diff(times[indices]) if exposure is None else
-                   np.maximum(0., np.diff(cumulative_exposure(times[indices]))))
-        occupancy += np.histogram(midpoint, edges, weights=weights)[0]
     counts = np.histogram(phases, edges)[0]
-    rates = np.divide(counts, occupancy, out=np.full(n_phase_bins, np.nan), where=occupancy > 0)
+    rates = np.divide(counts, occupancy, out=np.full(len(occupancy), np.nan), where=occupancy > 0)
     return dict(
         n_spikes=n, n_spikes_excluded=len(spikes) - n,
         preferred_phase_rad=preferred, mean_vector_length=mvl,
         pairwise_phase_consistency=float((n * mvl ** 2 - 1) / (n - 1)) if n > 1 else np.nan,
         rayleigh_p=rayleigh_p, rayleigh_z=float(n * mvl ** 2) if n else np.nan,
         is_phase_locked=bool(np.isfinite(rayleigh_p) and rayleigh_p < p_threshold),
-        phase_bin_edges_rad=edges, phase_counts=counts,
-        phase_occupancy_s=occupancy, phase_rate_hz=rates,
+        phase_bin_edges_rad=edges.copy(), phase_counts=counts,
+        phase_occupancy_s=occupancy.copy(), phase_rate_hz=rates,
         spike_phase_rad=sampled["phase_rad"], spike_valid_mask=sampled["valid_mask"],
-        parameters=dict(n_phase_bins=n_phase_bins, p_threshold=p_threshold,
+        parameters=dict(n_phase_bins=len(occupancy), p_threshold=p_threshold,
                         rayleigh_approximation="Zar_finite_n_exponential",
-                        occupancy_assignment="sample_interval_phase_midpoint",
+                        occupancy_assignment="linear_phase_time_in_bin",
                         exposure_selection="all_valid_lfp" if exposure is None else "explicit_intervals",
                         exposure_intervals_s=None if exposure is None else exposure.tolist()),
     )
@@ -570,11 +656,11 @@ def phase_precession(
     if not np.isfinite(minimum_peak_count) or minimum_peak_count < 0:
         raise ValueError("minimum_peak_count must be finite and nonnegative.")
     spikes = _spikes(spike_times_s)
-    sampled = sample_theta_phase(spikes, theta)
-    _, unwrapped, _, blocks = _theta_arrays(theta)
-    monotonic = all(np.all(np.diff(unwrapped[indices]) > 0) for _, indices in blocks)
+    support = _theta_support(theta)
+    sampled = support.sample(spikes)
+    monotonic = support.monotonic
     segments = []
-    for segment_id, _ in blocks:
+    for segment_id, _ in support.blocks:
         cycles = sampled["unwrapped_phase_rad"][sampled["segment_id"] == segment_id] / (2 * np.pi)
         # Sorting coordinates does not change the symmetric pair-difference
         # histogram. Preserve local phase reversals and report them; callers

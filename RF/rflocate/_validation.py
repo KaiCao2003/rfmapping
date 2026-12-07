@@ -43,11 +43,11 @@ def _flat_list(value: Any, label: str) -> list[Any]:
 
 
 
-def _spatial_axis(value: Any, label: str, expected_length: int) -> list[Any]:
+def _spatial_axis(value: Any, label: str, expected_length: int | None = None) -> list[Any]:
     """Restore MATLAB's scalar encoding for a singleton spatial axis."""
 
     if (
-        expected_length == 1
+        expected_length in (None, 1)
         and isinstance(value, Real)
         and not isinstance(value, bool)
     ):

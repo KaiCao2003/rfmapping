@@ -165,15 +165,22 @@ def load_motive_center_session(session_dir, *, probe="A", phase="baseline"):
     )
 
 
-def generate_lfp_from_open_ephys(session_dir, *, probe, channel, interval_s,
-                                  adc_time_origin_s, target_hz=1000., chunk_s=30.):
-    """Explicitly extract one raw electrode and anti-alias downsample in memory.
+def load_unit_peak_channels(session_dir, probe):
+    """Read waveform peak-to-peak maxima as physical Open Ephys channel IDs."""
+    directory = Path(session_dir) / "data" / "waveform" / f"Probe{probe}"
+    units = pd.read_csv(directory / "units.csv", index_col="unit_id")
+    channels = pd.read_csv(directory / "channels.csv", index_col="channel_index")
+    if not units.index.is_unique or not channels.index.is_unique:
+        raise ValueError("Waveform unit IDs and channel indices must each be unique.")
+    selected = channels.loc[units["best_channel_index"]]
+    if not np.array_equal(selected["channel_id"], units["best_channel_id"]):
+        raise ValueError("Waveform peak indices and channel IDs disagree.")
+    return pd.Series(selected["raw_channel_index"].to_numpy(int), index=units.index, name="peak_channel")
 
-    Requires the synchronized, unfiltered raw OE stream. Caller chooses a
-    zero-based physical channel and verifies acquisition supports low frequencies.
-    An AP-only/high-pass recording cannot recover theta. No files are written.
-    """
-    from scipy.signal import resample_poly
+
+def generate_lfp_blocks(session_dir, *, probe, channels, interval_s,
+                        adc_time_origin_s, target_hz=1000., chunk_s=5.):
+    """Read synchronized broadband OE data in time blocks shared by all requested electrodes."""
     from Utils.json_tools import read_formatted_json
     from Utils.si_utils import read_open_ephys_probe
 
@@ -187,8 +194,10 @@ def generate_lfp_from_open_ephys(session_dir, *, probe, channel, interval_s,
     q = int(round(fs / target_hz))
     if q < 1 or not np.isclose(fs / q, target_hz):
         raise ValueError("Choose a target rate that is an integer divisor of raw sample rate.")
-    if channel not in recording.channel_ids:
-        raise ValueError(f"Raw channel {channel} is absent.")
+    channels = np.asarray(channels)
+    if (channels.ndim != 1 or not len(channels) or channels.dtype.kind not in "iu"
+            or len(np.unique(channels)) != len(channels)):
+        raise ValueError("Choose distinct physical probe channel IDs as integers.")
     raw_times = recording.get_times()
     begin, end = np.asarray(interval_s, dtype=float) + adc_time_origin_s
     start, stop = np.searchsorted(raw_times, [begin, end])
@@ -204,26 +213,83 @@ def generate_lfp_from_open_ephys(session_dir, *, probe, channel, interval_s,
             raise ValueError("Raw LFP clock has gaps/nonuniform timing; extract continuous epochs separately.")
     step = max(q, int(chunk_s * fs) // q * q)
     pad = int(fs) // q * q
-    output = []
-    indices = []
-    for a in range(start, stop, step):
-        b = min(a + step, stop)
-        lo, hi = max(start, a - pad), min(stop, b + pad)
-        trace = recording.get_traces(start_frame=lo, end_frame=hi,
-                                     channel_ids=[channel], return_in_uV=True).ravel()
-        trace = resample_poly(trace.astype(float), 1, q)
-        take = np.arange(a, b, q)
-        output.append(trace[(take - lo) // q])
-        indices.append(take)
-    indices = np.concatenate(indices)
-    return dict(times_s=np.asarray(raw_times[indices]) - adc_time_origin_s,
-                voltage_uv=np.concatenate(output), sample_rate_hz=fs / q,
-                metadata=dict(session_dir=str(session_dir), probe=probe, channel=int(channel),
+    return dict(times_s=np.asarray(raw_times[start:stop:q]) - adc_time_origin_s,
+                channels=channels, sample_rate_hz=fs / q,
+                blocks=_lfp_blocks(recording, channels, start, stop, q, step, pad),
+                metadata=dict(session_dir=str(session_dir), probe=probe,
                               clock="ADC-relative seconds", adc_time_origin_s=float(adc_time_origin_s),
                               raw_sample_rate_hz=fs, sample_rate_hz=fs / q,
                               anti_alias="scipy.signal.resample_poly; 1-second block overlap",
                               amplitude_units="uV", source=str(raw_file),
                               session_info=file_evidence(session_dir / "data/session_info.json")))
+
+
+def _lfp_blocks(recording, channels, start, stop, q, step, pad):
+    from scipy.signal import resample_poly
+
+    for a in range(start, stop, step):
+        b = min(a + step, stop)
+        lo, hi = max(start, a - pad), min(stop, b + pad)
+        traces = recording.get_traces(start_frame=lo, end_frame=hi, channel_ids=channels, return_in_uV=True)
+        # Contiguous time rows keep the FIR on each channel identical to a single-electrode extraction.
+        samples = np.ascontiguousarray(traces.T, dtype=float)
+        downsampled = resample_poly(samples, 1, q, axis=1)
+        first = (a - lo) // q
+        length = (b - a + q - 1) // q
+        yield (a - start) // q, downsampled[:, first:first + length]
+
+
+def generate_lfp_from_open_ephys(session_dir, *, probe, channel, interval_s,
+                                  adc_time_origin_s, target_hz=1000., chunk_s=30.):
+    """Extract one ADC-timed electrode in memory for the single-channel NPZ format."""
+    data = generate_lfp_blocks(session_dir, probe=probe, channels=[channel], interval_s=interval_s,
+                               adc_time_origin_s=adc_time_origin_s, target_hz=target_hz, chunk_s=chunk_s)
+    return dict(times_s=data["times_s"], sample_rate_hz=data["sample_rate_hz"],
+                voltage_uv=np.concatenate([block[0] for _, block in data["blocks"]]),
+                metadata={**data["metadata"], "channel": int(channel)})
+
+
+def save_lfp_channels(path, data, *, overwrite=False):
+    """Store one shared clock and one voltage trace per physical channel, in bounded memory."""
+    import h5py
+    import os
+    from tempfile import NamedTemporaryFile
+
+    path = Path(path)
+    if path.exists() and not overwrite:
+        raise FileExistsError(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as temporary:
+        temporary_path = Path(temporary.name)
+    try:
+        with h5py.File(temporary_path, "w") as archive:
+            archive.attrs["metadata"] = json.dumps(data["metadata"])
+            archive["times_s"] = data["times_s"]
+            archive["channel_ids"] = data["channels"]
+            voltage = archive.create_dataset("voltage_uv", (len(data["channels"]), len(data["times_s"])),
+                                             dtype="f8", chunks=(1, min(16384, len(data["times_s"]))))
+            for start, block in data["blocks"]:
+                voltage[:, start:start + block.shape[1]] = block
+        if overwrite:
+            os.replace(temporary_path, path)
+        else:
+            os.link(temporary_path, path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
+def load_lfp_channels(path, channels, session):
+    """Read and align one requested physical channel at a time from a saved export."""
+    import h5py
+
+    with h5py.File(path, "r") as archive:
+        rows = {int(channel): row for row, channel in enumerate(archive["channel_ids"][:])}
+        metadata = json.loads(archive.attrs["metadata"])
+        times = archive["times_s"][:]
+        for channel in channels:
+            lfp = dict(times_s=times, sample_rate_hz=metadata["sample_rate_hz"],
+                       voltage_uv=archive["voltage_uv"][rows[channel]], metadata={**metadata, "channel": int(channel)})
+            yield int(channel), align_lfp_reference(lfp, session, channel=channel)
 
 
 def save_lfp(path, lfp, *, overwrite=False):
@@ -241,6 +307,23 @@ def load_lfp(path):
     with np.load(path, allow_pickle=False) as arrays:
         return dict(times_s=arrays["times_s"].copy(), voltage_uv=arrays["voltage_uv"].copy(),
                     sample_rate_hz=float(arrays["sample_rate_hz"]), metadata=json.loads(str(arrays["metadata"])))
+
+
+def align_lfp_reference(lfp, session, *, channel):
+    """Express a saved probe channel on the same ADC-relative clock as this session's spikes."""
+    metadata = lfp["metadata"]
+    if (Path(metadata["session_dir"]).resolve() != Path(session["session_dir"]).resolve()
+            or metadata["probe"] != session["probe"] or metadata["channel"] != channel):
+        raise ValueError("LFP reference must belong to the selected session, probe and channel.")
+    if metadata["clock"] != "ADC-relative seconds":
+        raise ValueError("LFP reference needs a declared ADC-relative timebase.")
+    source_origin = float(metadata["adc_time_origin_s"])
+    spike_origin = float(session["adc_time_origin_s"])
+    offset = source_origin - spike_origin
+    times = np.asarray(lfp["times_s"])
+    return {**lfp, "times_s": times if offset == 0 else times + offset,
+            "metadata": {**metadata, "source_adc_time_origin_s": source_origin,
+                         "adc_time_origin_s": spike_origin, "clock_shift_s": offset}}
 
 
 def _json_values(value):

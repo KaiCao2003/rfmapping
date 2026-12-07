@@ -29,6 +29,23 @@ def test_each_sector_uses_only_its_own_effect_weights(alternative, sign):
     )
 
 
+def test_historical_transforms_keep_component_centers_on_the_same_mask():
+    from Utils import rflocate as historical
+
+    response = np.zeros((4, 20))
+    response[1, [3, 5]] = [9, 12]
+    current = detect_rf(asrfmap(response), sigma=1, drop_bins=0, wrap_x=False)
+    source = historical.asrfmap(response)
+    summed = source.sum(*source.time_window_s)
+    options = dict(cluster_forming_z=1, drop_bins=0, wrap_x=False)
+    previous = historical.detect_rf(summed, **options)
+    np.testing.assert_array_equal(previous.mask_2d, current.mask_2d)
+    assert (previous.center_2d.sum(), current.center_2d.sum()) == (2, 1)
+    np.testing.assert_array_equal(
+        summed.rf_2d(is_center=True, show_progress=False, **options), previous.center_2d[0],
+    )
+
+
 def test_centers_group_diagonals_and_respect_horizontal_wrap():
     mask = np.array([[1, 0, 0, 0, 1], [0, 1, 0, 0, 0]], dtype=np.uint8)
     np.testing.assert_array_equal(_centers(mask, mask), [[1, 0, 0, 0, 1], [0, 0, 0, 0, 0]])

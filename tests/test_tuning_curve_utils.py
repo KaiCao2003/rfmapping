@@ -66,6 +66,26 @@ def _saved_hd_curves():
     }
 
 
+@pytest.mark.parametrize(("parameters", "cutoff", "second_class"), [({}, .25, 2), ({"kappa_cutoff": .1}, .1, 3)])
+def test_compatibility_classification_keeps_flags_and_uses_requested_kappa(parameters, cutoff, second_class):
+    from Utils.tuning_curve_utils import update_hd_classification
+
+    curves = _saved_hd_curves()
+    settings = curves["metadata"]["classification"]
+    settings["rayleigh_alpha"] = .05
+    del settings["shuffle_alpha"]
+    flags = [True] * len(curves["unit_id"])
+    curves["unit_data"]["shuffle_significant"] = flags.copy()
+
+    update_hd_classification(curves, **parameters)
+
+    assert settings["rayleigh_alpha"] == .05
+    assert "shuffle_alpha" not in settings
+    assert curves["unit_data"]["shuffle_significant"] == flags
+    assert settings["kappa_cutoff"] == cutoff
+    assert curves["unit_data"]["hd_class"] == [3, second_class, 1, 0, None]
+
+
 def test_classify_hd_refreshes_stale_threshold_metadata_and_flags():
     data = _saved_hd_curves()
     data["metadata"]["classification"].update(rayleigh_alpha=.05, shuffle_alpha=.05)
@@ -323,7 +343,7 @@ def test_tuning_curve_writes_exact_columnar_contract(
     monkeypatch.setattr(
         kilosort_utils,
         "_compress_times_to_epoch_clock",
-        lambda times, *_args: np.asarray(times, dtype=float),
+        lambda spikes, *_args: spikes.index.to_numpy(),
     )
     monkeypatch.setattr(
         kilosort_utils,
@@ -500,7 +520,7 @@ def test_tuning_curve_skips_unit_without_spikes_in_selected_epoch(
     monkeypatch.setattr(
         kilosort_utils,
         "_compress_times_to_epoch_clock",
-        lambda times, *_args: np.asarray(times, dtype=float),
+        lambda spikes, *_args: spikes.index.to_numpy(),
     )
     monkeypatch.setattr(
         kilosort_utils,

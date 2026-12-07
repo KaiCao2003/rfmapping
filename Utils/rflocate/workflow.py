@@ -13,28 +13,9 @@ from ._cache import rf_result_path, save_rf_result
 from .models import RFMapList
 from .io import load_rfmap
 from .detection import detect_rf
-from ._validation import _nonnegative_integer
+from RF.rflocate.workflow import rf_bin_qc
 
 __all__ = ["rf_bin_qc", "analyze_rf_file", "save_rf_unit_lists"]
-
-
-def rf_bin_qc(
-    summed: RFMapList,
-    *,
-    max_zero_bins: int = 2,
-) -> dict[str, np.ndarray]:
-    """Apply one zero-bin limit, including positions loaded from null/NaN."""
-    max_zero_bins = _nonnegative_integer(max_zero_bins, "max_zero_bins")
-    pooled = np.stack([rf_map.to_2d_array() for rf_map in summed])
-    zero = np.isnan(pooled) | (pooled == 0)
-    zero_counts = zero.sum(axis=(1, 2))
-    valid_counts = (~zero).sum(axis=(1, 2))
-    return {
-        "unit_ids": np.asarray(summed.unit_ids),
-        "zero_bins": zero_counts,
-        "valid_bins": valid_counts,
-        "keep": (zero_counts <= max_zero_bins) & (valid_counts > 0),
-    }
 
 
 def analyze_rf_file(

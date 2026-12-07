@@ -33,6 +33,14 @@ def test_acg_excludes_self_pairs_and_does_not_bridge_epochs():
     assert np.isnan(one["theta_index"])
 
 
+def test_phase_sampling_preserves_duplicate_spikes_gaps_and_source_segment_ids():
+    theta = ideal_theta([0., 1., 2., 3., 4.], segment_ids=[9, 9, -1, 3, 3])
+    sampled = sample_theta_phase([0., 1., 1., 2., 3., 4., 5.], theta)
+    np.testing.assert_array_equal(sampled["segment_id"], [9, 9, 9, -1, 3, 3, -1])
+    np.testing.assert_allclose(sampled["unwrapped_phase_rad"],
+                               16 * np.pi * np.array([0., 1., 1., np.nan, 3., 4., np.nan]))
+
+
 def test_rhythmic_population_has_peak_near_eight_hz():
     rng = np.random.default_rng(42)
     # Gaussian timing jitter damps high harmonics while preserving 8-Hz firing.
@@ -125,6 +133,22 @@ def test_phase_histogram_retains_missing_vs_observed_zero():
     assert np.all(np.isnan(result["phase_rate_hz"][missing]))
     assert np.all(result["phase_rate_hz"][~missing] == 0)
     assert np.isnan(result["rayleigh_p"])
+
+
+def test_phase_exposure_splits_bins_and_clips_movement_between_lfp_samples():
+    times = np.arange(2001) / 1000.
+    theta = ideal_theta(times, frequency=8.)
+    spikes = np.arange(.03125, 1., .125)
+    result = phase_locking(spikes, theta, exposure_intervals_s=[[.00037, 1.00037]])
+    np.testing.assert_allclose(result["phase_occupancy_s"], np.full(18, 1 / 18), atol=1e-12, rtol=0)
+    np.testing.assert_allclose(result["spike_phase_rad"], np.pi / 2, atol=1e-12)
+
+
+def test_phase_exposure_handles_backward_phase_and_a_stationary_segment():
+    theta = {"times_s": np.arange(4.), "unwrapped_phase_rad": np.pi * np.array([.5, -.5, -.5, 1.5]),
+             "segment_id": np.zeros(4, dtype=int)}
+    result = phase_locking([], theta, n_phase_bins=4, exposure_intervals_s=[[.5, 2.5]])
+    np.testing.assert_allclose(result["phase_occupancy_s"], [0, 1.75, .25, 0], atol=1e-12)
 
 
 def test_phase_exposure_conditions_both_spikes_and_occupancy():
@@ -224,6 +248,37 @@ def test_unit_analysis_is_independent_and_corrects_only_assessed_phase_tests():
     assert below_coverage["is_phase_locked"].isna().all()
     assert below_coverage["precession_candidate"].isna().all()
     assert below_coverage["rayleigh_q_bh"].isna().all()
+
+
+def test_local_electrodes_change_phase_locking_and_share_one_bh_family():
+    from scipy.stats import false_discovery_control
+    from Utils.theta_analysis import prepare_local_theta
+
+    times = np.arange(0., 30., .002)
+    intervals = [[0., 30.]]
+    spikes = np.arange(1.03125, 29., .125)
+    units = {25: spikes, 17: spikes, 8: spikes[::2], 4: np.array([])}
+    channels = {25: 7, 17: 2, 8: 7}
+    local = {
+        channel: dict(times_s=times, voltage_uv=np.cos(2 * np.pi * hz * times),
+                      sample_rate_hz=500., metadata={"channel": channel})
+        for channel, hz in [(2, 7.25), (7, 8.)]
+    }
+    result = analyze_theta_units(
+        units, prepare_local_theta(local.items(), intervals), peak_channels=channels,
+        tracking_intervals_s=intervals, moving_intervals_s=intervals,
+    )
+    table = result["summary"]
+    assert list(table.index) == list(units)
+    assert table["peak_channel"].dropna().to_dict() == channels
+    assert not table.loc[17, "is_phase_locked"] and table.loc[25, "is_phase_locked"]
+    assert table.loc[17, "theta_index"] == table.loc[25, "theta_index"]
+    assert set(result["lfp_reference"]["by_channel"]) == {"2", "7"}
+    pvalues = table["rayleigh_p"].dropna()
+    np.testing.assert_allclose(table.loc[pvalues.index, "rayleigh_q_bh"], false_discovery_control(pvalues))
+    with pytest.raises(ValueError, match="Missing LFP references"):
+        analyze_theta_units(units, [], peak_channels=channels, tracking_intervals_s=intervals,
+                            moving_intervals_s=intervals)
 
 
 def test_empty_unit_analysis_returns_complete_typed_summary():

@@ -12,9 +12,10 @@ _SESSION_NAME = re.compile(r"(?P<date>\d{6})_\d+")
 
 def counts_to_rates(counts, presentation_counts, time_bin_edges_s):
     """Divide pooled counts by presentations times each lag-bin width."""
-    counts = np.asarray(counts, dtype=float)
+    rates = np.array(counts, dtype=float, copy=True)
     exposure = np.asarray(presentation_counts)[..., None] * np.diff(time_bin_edges_s)
-    return np.divide(counts, exposure, out=np.full_like(counts, np.nan), where=exposure > 0)
+    rates /= np.where(exposure > 0, exposure, np.nan)
+    return rates
 
 
 def aggregate_rate(rates, time_bin_edges_s, start, stop):

@@ -116,7 +116,7 @@ def test_heading_profile_calculation_is_in_memory_and_preserves_missing_bins(mon
     occupancy_samples = np.zeros(30)
     occupancy_samples[[3, 12]] = [20., 40.]
     curves = xr.DataArray(counts, dims=("angle", "unit"), coords={"unit": [9, 7]},
-                          attrs={"occupancy": occupancy_samples})
+                      attrs={"occupancy": occupancy_samples, "fs": 10., "bin_edges": [np.arange(0., 361., 12.)]})
     spikes, feature, epochs = object(), object(), object()
 
     def compute(**settings):

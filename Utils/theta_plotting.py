@@ -192,8 +192,11 @@ def plot_theta_unit(unit_results, title="Theta analysis", *, summary=None):
     else:
         for axis in axes[2]:
             _unavailable(axis, "Phase precession not assessed")
-    if summary is not None and summary["theta_status"] != "computed":
-        title += f"\n{summary['theta_status'].replace('_', ' ')}"
+    if summary is not None:
+        if pd.notna(summary.get("peak_channel")):
+            title += f" · peak-channel LFP {summary['peak_channel']}"
+        if summary["theta_status"] != "computed":
+            title += f"\n{summary['theta_status'].replace('_', ' ')}"
     return _finish(fig, title)
 
 
