@@ -147,11 +147,55 @@ def test_lfp_round_trip_uses_exact_requested_path_and_refuses_overwrite(tmp_path
     np.testing.assert_array_equal(load_lfp(path)["voltage_uv"], updated["voltage_uv"])
 
 
+def test_lfp_alignment_recovers_spike_phase_and_rejects_a_different_reference(tmp_path):
+    from EBB.center_cell_io import align_lfp_reference
+    from Utils.theta_analysis import sample_theta_phase
+
+    # Spikes use ADC origin 100.000 s. This LFP export started its clock 31.25 ms later.
+    times = np.arange(1000) / 1000.
+    offset = .03125
+    lfp = {"times_s": times, "metadata": {"session_dir": str(tmp_path), "probe": "A", "channel": 2,
+           "clock": "ADC-relative seconds", "adc_time_origin_s": 100. + offset}}
+    session = {"session_dir": tmp_path, "probe": "A", "adc_time_origin_s": 100.}
+    aligned = align_lfp_reference(lfp, session, channel=2)
+    theta = {"times_s": aligned["times_s"], "unwrapped_phase_rad": 2 * np.pi * 8 * (times + offset),
+             "segment_id": np.zeros(len(times), dtype=int)}
+    np.testing.assert_allclose(sample_theta_phase([.25, .5], theta)["phase_rad"], 0., atol=1e-12)
+    assert aligned["metadata"]["clock_shift_s"] == offset
+    np.testing.assert_array_equal(lfp["times_s"], times)
+    with pytest.raises(ValueError, match="session, probe and channel"):
+        align_lfp_reference(lfp, session, channel=3)
+
+
 def test_lfp_reader_does_not_create_missing_export(tmp_path):
     path = tmp_path / "not_exported.npz"
     with pytest.raises(FileNotFoundError):
         load_lfp(path)
     assert not path.exists()
+
+
+def test_local_lfp_resolves_physical_peak_and_reads_each_trace_on_the_spike_clock(tmp_path):
+    from EBB.center_cell_io import load_lfp_channels, load_unit_peak_channels, save_lfp_channels
+
+    directory = tmp_path / "data/waveform/ProbeA"
+    directory.mkdir(parents=True)
+    (directory / "units.csv").write_text("unit_id,best_channel_index,best_channel_id\n9,1,61\n4,0,12\n")
+    (directory / "channels.csv").write_text("channel_index,channel_id,raw_channel_index\n0,12,7\n1,61,3\n")
+    assert load_unit_peak_channels(tmp_path, "A").to_dict() == {9: 3, 4: 7}
+    metadata = dict(session_dir=str(tmp_path), probe="A", clock="ADC-relative seconds",
+                    adc_time_origin_s=10., sample_rate_hz=1000.)
+    data = dict(times_s=np.arange(4) / 1000., channels=[7, 3], metadata=metadata,
+                blocks=[(0, np.array([[1, 2], [5, 6]])), (2, np.array([[3, 4], [7, 8]]))])
+    path = tmp_path / "electrodes.h5"
+    save_lfp_channels(path, data)
+    session = dict(session_dir=tmp_path, probe="A", adc_time_origin_s=9.)
+    loaded = dict(load_lfp_channels(path, [3, 7], session))
+    np.testing.assert_array_equal(loaded[3]["voltage_uv"], [5, 6, 7, 8])
+    np.testing.assert_array_equal(loaded[7]["voltage_uv"], [1, 2, 3, 4])
+    np.testing.assert_array_equal(loaded[3]["times_s"], data["times_s"] + 1.)
+    assert loaded[3]["metadata"]["channel"] == 3
+    with pytest.raises(KeyError):
+        list(load_lfp_channels(path, [61], session))
 
 
 def test_motive_reader_preserves_saved_geometry_native_yaw_and_silent_units(tmp_path, monkeypatch):

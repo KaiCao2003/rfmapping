@@ -143,17 +143,12 @@ def predict_hd_rf(model, hd_deg):
 
 def calculate_heading_profiles(spikes, feature, epochs, *, feature_fs_hz):
     """Calculate 30-bin counts and rates from supplied synchronized inputs; no I/O."""
-    import pynapple as nap
+    from HD.tuning_curve_utils import count_headings
 
-    curves = nap.compute_tuning_curves(data=spikes, features=feature, bins=30, epochs=epochs,
-                                      range=(0., 360.), return_counts=True, fs=feature_fs_hz)
-    curves = curves.transpose("unit", *[dim for dim in curves.dims if dim != "unit"])
-    counts = np.asarray(curves.values, dtype=float)
-    occupancy = np.asarray(curves.attrs["occupancy"]).reshape(-1) / feature_fs_hz
-    rates = np.divide(counts, occupancy, out=np.full_like(counts, np.nan), where=occupancy > 0)
-    ids = curves.coords["unit"].values.astype(int)
-    profiles = pd.DataFrame(rates, index=ids, columns=np.arange(6., 360., 12.))
-    return profiles, counts, occupancy
+    counts = count_headings(spikes, feature, epochs, feature_fs_hz, bins=30)
+    centers = (counts.angle_edges[:-1] + counts.angle_edges[1:]) / 2
+    profiles = pd.DataFrame(counts.firing_rates, index=counts.unit_ids, columns=centers)
+    return profiles, counts.spike_counts.astype(float), counts.occupancy_seconds
 
 
 def save_heading_profiles(path, profiles, counts, occupancy, *, metadata,

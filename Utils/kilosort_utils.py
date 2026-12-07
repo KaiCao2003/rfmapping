@@ -16,70 +16,17 @@ except Exception:  # pragma: no cover - fallback is exercised only without numba
     prange = range
 
 
-def _compress_times_to_epoch_clock(
-        times: np.ndarray,
-        ep_starts: np.ndarray,
-        ep_ends: np.ndarray,
-        cum_lengths: np.ndarray,
-) -> np.ndarray:
-    """Map real timestamps into a contiguous epoch clock."""
-    if times.size == 0 or ep_starts.size == 0:
-        return np.empty(0, dtype=float)
-
-    segment_idx = np.searchsorted(ep_ends, times, side="left")
-    valid = segment_idx < ep_starts.size
-    if not np.any(valid):
-        return np.empty(0, dtype=float)
-
-    valid_positions = np.flatnonzero(valid)
-    valid_segments = segment_idx[valid]
-    valid[valid_positions] = times[valid_positions] >= ep_starts[valid_segments]
-
-    if not np.any(valid):
-        return np.empty(0, dtype=float)
-
-    segment_idx = segment_idx[valid]
-    times = times[valid]
-    return cum_lengths[segment_idx] + (times - ep_starts[segment_idx])
+def _compress_times_to_epoch_clock(spikes, epochs, cum_lengths):
+    """Map spikes already restricted to the observed epochs onto their joined clock."""
+    segment = epochs.in_interval(spikes).astype(np.intp)
+    return cum_lengths[segment] + (spikes.t - epochs.start[segment])
 
 
-def _flatten_feature_segments(
-        feature_tsd: nap.Tsd,
-        ep_starts: np.ndarray,
-        ep_ends: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Flatten feature samples while retaining epoch-local slice boundaries."""
-    feature_t = feature_tsd.index.to_numpy()
-    feature_values = np.asarray(feature_tsd.values, dtype=float).reshape(-1)
-
-    segment_starts = np.zeros(ep_starts.size, dtype=np.int64)
-    segment_ends = np.zeros(ep_starts.size, dtype=np.int64)
-    time_segments: list[np.ndarray] = []
-    value_segments: list[np.ndarray] = []
-
-    offset = 0
-    for k, (start, end) in enumerate(zip(ep_starts, ep_ends)):
-        start_idx = np.searchsorted(feature_t, start, side="left")
-        end_idx = np.searchsorted(feature_t, end, side="right")
-        segment_t = feature_t[start_idx:end_idx]
-        segment_values = feature_values[start_idx:end_idx]
-
-        segment_starts[k] = offset
-        offset += len(segment_t)
-        segment_ends[k] = offset
-
-        if len(segment_t) > 0:
-            time_segments.append(segment_t)
-            value_segments.append(segment_values)
-
-    if time_segments:
-        flat_times = np.concatenate(time_segments).astype(float, copy=False)
-        flat_values = np.concatenate(value_segments).astype(float, copy=False)
-    else:
-        flat_times = np.empty(0, dtype=float)
-        flat_values = np.empty(0, dtype=float)
-
-    return flat_times, flat_values, segment_starts, segment_ends
+def _flatten_feature_segments(feature, epochs):
+    """Keep the Pynapple epoch boundaries when looking up shuffled spike headings."""
+    observed = feature.restrict(epochs)
+    offsets = np.r_[0, observed.count(ep=epochs).values.cumsum(dtype=np.int64)]
+    return observed.t, np.asarray(observed.values, dtype=float).reshape(-1), offsets[:-1], offsets[1:]
 
 
 def _bin_edges_from_tuning_curves(
@@ -115,202 +62,46 @@ def _compute_shuffle_r_numpy(
         cos_angles: np.ndarray,
         sin_angles: np.ndarray,
 ) -> np.ndarray:
-    out = np.full(shifts.size, np.nan, dtype=float)
-    if total_valid_len <= 0 or compressed_times.size == 0:
+    """Shift on observed time only, then sample the nearest frame within its epoch."""
+    out = np.full(shifts.size, np.nan)
+    if total_valid_len <= 0 or not compressed_times.size or not feature_times.size:
         return out
     if not np.all(np.isfinite(occupancy_counts) & (occupancy_counts > 0)):
         return out
 
-    n_bins = occupancy_counts.size
-    for j, shift in enumerate(shifts):
-        shifted_compressed = (compressed_times + shift) % total_valid_len
-        segment_idx = np.searchsorted(cum_lengths, shifted_compressed, side="right") - 1
-        valid_segment = (segment_idx >= 0) & (segment_idx < ep_starts.size)
-        if not np.any(valid_segment):
-            continue
+    n_bins = len(occupancy_counts)
+    frame_bins = np.searchsorted(bin_edges, feature_values, side="right") - 1
+    frame_bins[feature_values == bin_edges[-1]] = n_bins - 1
+    has_frames = feature_segment_ends > feature_segment_starts
+    for j in prange(len(shifts)):
+        shifted = (compressed_times + shifts[j]) % total_valid_len
+        epoch = np.searchsorted(cum_lengths, shifted, side="right") - 1
+        if not np.all(has_frames):
+            keep = has_frames[epoch]
+            shifted, epoch = shifted[keep], epoch[keep]
+        times = ep_starts[epoch] + (shifted - cum_lengths[epoch])
 
-        shifted_times = ep_starts[segment_idx[valid_segment]] + (
-                shifted_compressed[valid_segment] - cum_lengths[segment_idx[valid_segment]]
-        )
-        segment_idx = segment_idx[valid_segment]
-
-        nearest_values = np.full(shifted_times.size, np.nan, dtype=float)
-        for segment in np.unique(segment_idx):
-            seg_mask = segment_idx == segment
-            start = feature_segment_starts[segment]
-            end = feature_segment_ends[segment]
-            if end <= start:
-                continue
-
-            segment_times = feature_times[start:end]
-            local_times = shifted_times[seg_mask]
-            positions = np.searchsorted(segment_times, local_times, side="left") + start
-            before = np.maximum(positions - 1, start)
-            after = np.minimum(positions, end - 1)
-
-            choose_after = positions == start
-            in_middle = (positions > start) & (positions < end)
-            choose_after[in_middle] = (
-                    feature_times[after[in_middle]] - local_times[in_middle]
-                    <= local_times[in_middle] - feature_times[before[in_middle]]
-            )
-            nearest_idx = np.where(choose_after, after, before)
-            nearest_values[seg_mask] = feature_values[nearest_idx]
-
-        nearest_values = nearest_values[np.isfinite(nearest_values)]
-        if nearest_values.size == 0:
-            continue
-
-        counts = np.histogram(nearest_values, bins=bin_edges)[0].astype(float)
+        first = feature_segment_starts[epoch]
+        last = feature_segment_ends[epoch] - 1
+        right = np.searchsorted(feature_times, times)
+        left = np.minimum(np.maximum(right - 1, first), last)
+        right = np.minimum(np.maximum(right, first), last)
+        # Equal distances belong to the later frame, as in Ts.value_from.
+        nearest = np.where(feature_times[right] - times <= times - feature_times[left], right, left)
+        bins = frame_bins[nearest]
+        counts = np.bincount(bins[(bins >= 0) & (bins < n_bins)], minlength=n_bins)
         rates = counts / occupancy_counts
-        rate_sum = np.sum(rates)
-        if rate_sum > 0:
+        total_rate = np.sum(rates)
+        if total_rate > 0:
             real = np.sum(rates * cos_angles)
             imag = np.sum(rates * sin_angles)
-            out[j] = np.sqrt(real * real + imag * imag) / rate_sum
-
+            out[j] = np.sqrt(real * real + imag * imag) / total_rate
     return out
 
 
-if njit is not None:
-    @njit(cache=True, nogil=True)
-    def _find_epoch_from_compressed(value, cum_lengths):
-        if value < 0.0 or value >= cum_lengths[-1]:
-            return -1
-
-        left = 0
-        right = cum_lengths.shape[0]
-        while left < right:
-            mid = (left + right) // 2
-            if cum_lengths[mid] <= value:
-                left = mid + 1
-            else:
-                right = mid
-
-        epoch_idx = left - 1
-        if epoch_idx < 0 or epoch_idx >= cum_lengths.shape[0] - 1:
-            return -1
-        return epoch_idx
-
-
-    @njit(cache=True, nogil=True)
-    def _nearest_feature_index(time_value, feature_times, start, end):
-        if end <= start:
-            return -1
-
-        left = start
-        right = end
-        while left < right:
-            mid = (left + right) // 2
-            if feature_times[mid] < time_value:
-                left = mid + 1
-            else:
-                right = mid
-
-        if left <= start:
-            return start
-        if left >= end:
-            return end - 1
-
-        before = left - 1
-        after = left
-        if feature_times[after] - time_value <= time_value - feature_times[before]:
-            return after
-        return before
-
-
-    @njit(cache=True, nogil=True)
-    def _bin_index(value, bin_edges):
-        n_bins = bin_edges.shape[0] - 1
-        if not np.isfinite(value) or value < bin_edges[0] or value > bin_edges[n_bins]:
-            return -1
-        if value == bin_edges[n_bins]:
-            return n_bins - 1
-
-        left = 0
-        right = bin_edges.shape[0]
-        while left < right:
-            mid = (left + right) // 2
-            if bin_edges[mid] <= value:
-                left = mid + 1
-            else:
-                right = mid
-
-        idx = left - 1
-        if idx < 0 or idx >= n_bins:
-            return -1
-        return idx
-
-
-    @njit(cache=True, parallel=True, nogil=True)
-    def _compute_shuffle_r_numba(
-            compressed_times,
-            shifts,
-            total_valid_len,
-            ep_starts,
-            cum_lengths,
-            feature_times,
-            feature_values,
-            feature_segment_starts,
-            feature_segment_ends,
-            bin_edges,
-            occupancy_counts,
-            cos_angles,
-            sin_angles,
-    ):
-        n_shuffles = shifts.shape[0]
-        n_bins = occupancy_counts.shape[0]
-        out = np.full(n_shuffles, np.nan)
-
-        if total_valid_len <= 0.0 or compressed_times.shape[0] == 0:
-            return out
-
-        for b in range(n_bins):
-            if not np.isfinite(occupancy_counts[b]) or occupancy_counts[b] <= 0.0:
-                return out
-
-        for j in prange(n_shuffles):
-            counts = np.zeros(n_bins)
-
-            for spike_idx in range(compressed_times.shape[0]):
-                shifted_compressed = compressed_times[spike_idx] + shifts[j]
-                shifted_compressed -= np.floor(shifted_compressed / total_valid_len) * total_valid_len
-
-                epoch_idx = _find_epoch_from_compressed(shifted_compressed, cum_lengths)
-                if epoch_idx < 0:
-                    continue
-
-                shifted_time = ep_starts[epoch_idx] + (
-                        shifted_compressed - cum_lengths[epoch_idx]
-                )
-                feature_idx = _nearest_feature_index(
-                    shifted_time,
-                    feature_times,
-                    feature_segment_starts[epoch_idx],
-                    feature_segment_ends[epoch_idx],
-                )
-                if feature_idx < 0:
-                    continue
-
-                bin_idx = _bin_index(feature_values[feature_idx], bin_edges)
-                if bin_idx >= 0:
-                    counts[bin_idx] += 1.0
-
-            rate_sum = 0.0
-            real = 0.0
-            imag = 0.0
-            for b in range(n_bins):
-                rate = counts[b] / occupancy_counts[b]
-                rate_sum += rate
-                real += rate * cos_angles[b]
-                imag += rate * sin_angles[b]
-
-            if rate_sum > 0.0:
-                out[j] = np.sqrt(real * real + imag * imag) / rate_sum
-
-        return out
-else:
-    _compute_shuffle_r_numba = None
+_compute_shuffle_r_numba = (
+    njit(cache=True, parallel=True, nogil=True)(_compute_shuffle_r_numpy) if njit is not None else None
+)
 
 
 def locate_spikes(cluster_KSLabel_sort: list | np.ndarray, spike_clusters: np.ndarray, spike_times: np.ndarray) -> list:
@@ -551,17 +342,6 @@ def shuffle_neuro_data(base_dir: str, probe_name: str, hd_tuning_curves: xarray.
         peak_rate_all = hd_tuning_curves.max(dim=angle_dim).values
         overall_rate_all = np.asarray(hd_tuning_curves.attrs["rates"], dtype=float)
         occupancy_counts = np.asarray(hd_tuning_curves.attrs["occupancy"], dtype=float).reshape(-1)
-        p_i = occupancy_counts / occupancy_counts.sum()
-
-        ic_all = np.full(n_units, np.nan, dtype=float)
-        for i in range(n_units):
-            lambda_i = rates_mat[i]
-            lambda_bar = overall_rate_all[i]
-            valid = (p_i > 0) & (lambda_i > 0) & (lambda_bar > 0)
-            ic_all[i] = np.sum(
-                p_i[valid] * (lambda_i[valid] / lambda_bar) * np.log2(lambda_i[valid] / lambda_bar)
-            )
-
         mi_df = nap.compute_mutual_information(hd_tuning_curves)
 
         R_all = np.full(n_units, np.nan, dtype=float)
@@ -655,9 +435,7 @@ def shuffle_neuro_data(base_dir: str, probe_name: str, hd_tuning_curves: xarray.
 
         shuffle_bin_edges = _bin_edges_from_tuning_curves(hd_tuning_curves, num_of_bins_in_hd)
         feature_times, feature_values, feature_segment_starts, feature_segment_ends = _flatten_feature_segments(
-            hd_tsd,
-            ep_starts,
-            ep_ends,
+            hd_tsd, time_support,
         )
         cos_angles = np.cos(angles_rad)
         sin_angles = np.sin(angles_rad)
@@ -668,7 +446,7 @@ def shuffle_neuro_data(base_dir: str, probe_name: str, hd_tuning_curves: xarray.
             for i in range(n_units):
                 cluster_id = all_cluster_ids[i]
                 observed_R = R_all[i]
-                spk_times = tsgroup[cluster_id].restrict(time_support).index.to_numpy()
+                spk_times = tsgroup[cluster_id].restrict(time_support)
 
                 if len(spk_times) == 0 or num_shuffle <= 0 or total_valid_len <= 0:
                     pbar.update(num_shuffle)
@@ -676,8 +454,7 @@ def shuffle_neuro_data(base_dir: str, probe_name: str, hd_tuning_curves: xarray.
 
                 compressed_times = _compress_times_to_epoch_clock(
                     spk_times,
-                    ep_starts,
-                    ep_ends,
+                    time_support,
                     cum_lengths,
                 )
 
@@ -715,7 +492,8 @@ def shuffle_neuro_data(base_dir: str, probe_name: str, hd_tuning_curves: xarray.
             "overall_rate": overall_rate_all,
             "background_rate": background_rate_all,
             "directional_range_width_deg": directional_range_width_deg_all,
-            "IC_bits_per_spike_manual": ic_all,
+            # Existing CSV readers expect this column and a zero for silent units.
+            "IC_bits_per_spike_manual": np.where(overall_rate_all > 0, mi_df["bits/spike"], 0.),
             "R": R_all,
             "n_obs": n_obs_all,
             "z_rayleigh": z_rayleigh_all,
