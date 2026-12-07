@@ -137,6 +137,18 @@ def test_unpresented_counts_convert_to_missing_rates_without_erasing_observed_ze
     np.testing.assert_allclose(rates[0].spike_counts, [[[0], [np.nan], [np.nan]]])
 
 
+def test_missing_count_in_one_unit_preserves_shared_dtype_and_measured_zeros(tmp_path):
+    source = _write_source(
+        tmp_path / "units.rfmap", [[[[0, 2]]], [[[None, 3]]]], [0, 0.1, 0.2],
+        stimulusPresentationCounts=[[1]],
+    )
+    counts = load_rf_maps(source)
+    assert counts[0].dtype == counts[1].dtype == np.dtype(float)
+    np.testing.assert_array_equal(counts[0].spike_counts, [[[0, 2]]])
+    np.testing.assert_array_equal(counts[1].spike_counts, [[[np.nan, 3]]])
+    assert all(not unit.spike_counts.flags.writeable for unit in counts)
+
+
 def test_batch_reconstructs_presentations_once_only_when_explicitly_requested(tmp_path, monkeypatch):
     source = _write_source(
         tmp_path / "legacy_counts.rfmap",

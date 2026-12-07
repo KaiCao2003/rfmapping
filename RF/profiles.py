@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 
 from RF.rflocate import load_rf as load_detected_rf, load_rfmap, load_rf_tc, rf_result_path
+from RF.rflocate.io import load_rf_grid
 from Utils.direction_comparison import normalize_tc, rebin_profiles, recording_profiles, tc_loader
 
 
@@ -98,8 +99,8 @@ def load_rf_centers(source, *, probe="A", detected_rf_path=None):
     """Read every saved center from the default or explicitly selected sidecar."""
     source = Path(source)
     result = load_detected_rf(rf_result_path(source) if detected_rf_path is None else detected_rf_path)
-    grid = load_rfmap(source)[0]
-    return rf_centers(result, x_positions=grid.x_positions, y_positions=grid.y_positions, probe=probe)
+    x, y = load_rf_grid(source)
+    return rf_centers(result, x_positions=x, y_positions=y, probe=probe)
 
 
 def load_rf(path, *, mouse, date, probe="A", label="RF", axis="x", range: list[int] | None = None):

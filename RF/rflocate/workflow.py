@@ -183,6 +183,7 @@ def analyze_rf_maps(
     response_1d = summed.sum_to_1d(axis="x", missing_as_zero=True)
     if smoothing_2d:
         summed = smooth_rf_maps(summed)
+    unit_ids = summed.unit_ids
     analyses = {}
     for detection_type in rf_types:
         sigma_2d, sigma_1d = rf_sigmas[detection_type]
@@ -220,19 +221,17 @@ def analyze_rf_maps(
             result_1d = RFResult(
                 mask_2d=result_2d.project(axis="x"),
                 center_2d=result_2d.project(axis="x", center_only=True),
-                unit_ids=summed.unit_ids, manifest=manifest, cache_key=projection_key,
+                unit_ids=unit_ids, manifest=manifest, cache_key=projection_key,
             )
         else:
             result_1d = detect_rf(response_1d, sigma=sigma_1d, drop_bins=drop_bins, **options)
         mask_1d = result_1d.mask_2d[:, 0, :]
         center_1d = result_1d.center_2d[:, 0, :]
         units_with_rf = [
-            (probe, summed.unit_ids[index])
-            for index in np.flatnonzero(mask_2d.any(axis=(1, 2)))
+            (probe, unit_ids[index]) for index in np.flatnonzero(mask_2d.any(axis=(1, 2)))
         ]
         units_with_rf_1d = [
-            (probe, summed.unit_ids[index])
-            for index in np.flatnonzero(mask_1d.any(axis=1))
+            (probe, unit_ids[index]) for index in np.flatnonzero(mask_1d.any(axis=1))
         ]
         analyses[detection_type] = {
             "source_path": source_path,

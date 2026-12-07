@@ -12,6 +12,8 @@ import os
 import sys
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from dataclasses import dataclass
 from numbers import Integral, Real
 from typing import Any, Literal
 
@@ -532,6 +534,147 @@ def _freeze(array: NDArray[Any]) -> NDArray[Any]:
     return array
 
 
+@dataclass
+class _ResponseGrid:
+    """Per-unit arrays are flattened over position until the output maps are assembled."""
+
+    shape: tuple[int, int]
+    counts: np.ndarray
+    stratum_indices: tuple
+    responses: np.ndarray
+    null_mean: np.ndarray
+    null_sd: np.ndarray
+    testable: np.ndarray
+    z: np.ndarray
+
+
+def _stratified_reference(responses, positions, groups, counts):
+    """Pool expected sums and their finite-population variances within each trial stratum."""
+    n_positions = counts.size
+    expected = np.zeros((len(responses), n_positions))
+    variance = np.zeros_like(expected)
+    for indices in groups:
+        frequency = np.bincount(positions[indices], minlength=n_positions).astype(float)
+        observed = responses[:, indices]
+        expected += observed.mean(axis=1, dtype=float)[:, None] * frequency
+        if len(indices) > 1:
+            factor = frequency * (len(indices) - frequency) / (len(indices) - 1)
+            variance += observed.var(axis=1, dtype=float)[:, None] * factor
+    visited = counts > 0
+    mean = np.full_like(expected, np.nan)
+    sd = np.full_like(expected, np.nan)
+    mean[:, visited] = expected[:, visited] / counts[visited]
+    sd[:, visited] = np.sqrt(np.maximum(variance[:, visited], 0.0)) / counts[visited]
+    return mean, sd
+
+
+def _spatial_response_grid(responses, positions, strata, shape, reference):
+    """Compute mean responses on the native grid and standardize against the requested baseline."""
+    n_positions = shape[0] * shape[1]
+    counts = np.bincount(positions, minlength=n_positions).astype(float)
+    visited = counts > 0
+    groups = tuple(np.flatnonzero(strata == group) for group in range(int(strata.max()) + 1))
+    means = np.full((len(responses), n_positions), np.nan)
+    for unit, response in enumerate(responses):
+        sums = np.bincount(positions, weights=response, minlength=n_positions)
+        means[unit, visited] = sums[visited] / counts[visited]
+    if reference == "bottom_row":
+        baseline = means[:, -2 * shape[1]:]
+        null_mean = np.broadcast_to(baseline.mean(axis=1, keepdims=True), means.shape)
+        null_sd = np.broadcast_to(baseline.std(axis=1, keepdims=True), means.shape)
+    else:
+        null_mean, null_sd = _stratified_reference(responses, positions, groups, counts)
+    # No exposure or no baseline variation makes a standardized response undefined.
+    testable = (visited & np.isfinite(means) & np.isfinite(null_mean)
+                & np.isfinite(null_sd) & (null_sd > 0))
+    z = np.zeros_like(means)
+    z[testable] = (means[testable] - null_mean[testable]) / null_sd[testable]
+    return _ResponseGrid(shape, counts, groups, means, null_mean, null_sd, testable, z)
+
+
+def _candidate_clusters(grid, threshold, decay, alternative, wrap):
+    shape = (len(grid.responses), *grid.shape)
+    scores = (grid.z if alternative == "greater" else -grid.z).reshape(shape)
+    valid = grid.testable.reshape(shape)
+    candidates = valid & (scores >= threshold)
+    if decay:
+        # Expand once from the original seed bins. Only the horizontal axis may wrap.
+        neighbors = ndimage.maximum_filter(
+            candidates, size=(1, 3, 3), mode=("constant", "constant", "wrap" if wrap else "constant"),
+        )
+        candidates |= neighbors & valid & (scores >= threshold - decay)
+    labels = np.zeros(shape, dtype=np.int32)
+    masses = []
+    for unit, candidate in enumerate(candidates):
+        labels[unit], unit_masses = _label_clusters(scores[unit], candidate, wrap_x=wrap)
+        masses.append(unit_masses)
+    return candidates, labels, masses
+
+
+def _permutation_maxima(grid, responses, positions, *, count, batch_size, seed, n_workers,
+                        threshold, alternative, wrap, show_progress):
+    """Shuffle position labels within strata, sharing each draw across every unit."""
+    n_units, n_positions = len(responses), grid.counts.size
+    maxima = np.empty((n_units, count))
+    visited = grid.counts > 0
+    rng = np.random.default_rng(seed)
+    with ExitStack() as resources:
+        pool = (resources.enter_context(ThreadPoolExecutor(n_workers, thread_name_prefix="rf-shuffle"))
+                if n_workers > 1 else None)
+        progress = _make_progress_bar(total=count, n_workers=n_workers) if show_progress else None
+        if progress is not None:
+            resources.callback(progress.close)
+        for start in range(0, count, batch_size):
+            size = min(batch_size, count - start)
+            labels = _permuted_label_batch(positions, grid.stratum_indices, size, rng)
+            # Multiple units share one label matrix. A single unit can parallelize across draws.
+            chunks = np.array_split(labels, min(n_workers, size)) if n_units == 1 else (labels,)
+            offset = start
+            pending = []
+            for chunk in chunks:
+                target = slice(offset, offset + len(chunk))
+                flat_bins = chunk + np.arange(len(chunk), dtype=np.int64)[:, None] * n_positions
+                for unit in range(n_units):
+                    args = (responses[unit], flat_bins, n_positions, grid.counts, visited,
+                            grid.null_mean[unit], grid.null_sd[unit], grid.testable[unit],
+                            grid.shape, threshold, alternative, wrap)
+                    if pool is None:
+                        maxima[unit, target] = _null_masses_for_unit(*args)
+                    else:
+                        pending.append((unit, target, pool.submit(_null_masses_for_unit, *args)))
+                offset = target.stop
+            for unit, target, future in pending:
+                maxima[unit, target] = future.result()
+            if progress is not None:
+                progress.update(size)
+    return maxima
+
+
+def _filter_clusters(labels, masses, candidates, valid, maxima, *, shuffle, alpha,
+                     fill_holes, minimum_neighbors, wrap, drop_bins):
+    """Select shuffled clusters by p-value or exploratory components by size."""
+    significant = np.zeros_like(candidates)
+    filled = np.zeros_like(candidates)
+    retained = np.zeros_like(candidates)
+    pvalues = []
+    for unit, unit_masses in enumerate(masses):
+        if shuffle:
+            p = _cluster_pvalues(unit_masses, maxima[unit])
+            ids = np.flatnonzero(p <= alpha) + 1
+            selected = np.where(np.isin(labels[unit], ids), labels[unit], 0)
+            significant[unit] = selected > 0
+            if fill_holes:
+                filled[unit] = _fill_single_holes(selected, valid[unit], wrap_x=wrap,
+                                                  min_hole_neighbors=minimum_neighbors)
+            retained[unit] = significant[unit] | filled[unit]
+        else:
+            p = np.full(unit_masses.shape, np.nan)
+            sizes = np.bincount(labels[unit].ravel())
+            retained[unit] = candidates[unit] & (sizes[labels[unit]] > drop_bins)
+        pvalues.append(_freeze(p))
+    return tuple(pvalues), significant, filled, retained
+
+
 def detect_rf(
     responses: Any,
     position_ids: Any,
@@ -680,295 +823,38 @@ def detect_rf(
             parallel_items,
             is_shuffle=is_shuffle,
         )
-    counts = np.bincount(positions, minlength=n_positions).astype(np.float64)
-    valid_flat = counts > 0
-    stratum_indices: list[NDArray[np.int64]] = []
-    stratum_position_counts: list[NDArray[np.float64]] = []
-    for stratum in range(int(strata.max()) + 1):
-        indices = np.flatnonzero(strata == stratum).astype(np.int64)
-        stratum_indices.append(indices)
-        stratum_position_counts.append(
-            np.bincount(positions[indices], minlength=n_positions).astype(np.float64)
-        )
-    stratum_indices_tuple = tuple(stratum_indices)
-
-    expected_sums = np.zeros((n_units, n_positions), dtype=np.float64)
-    variance_sums = np.zeros_like(expected_sums)
-    for indices, position_counts in zip(
-        stratum_indices,
-        stratum_position_counts,
-        strict=True,
-    ):
-        stratum_responses = response_values[:, indices]
-        stratum_size = indices.size
-        means = stratum_responses.mean(axis=1, dtype=np.float64)
-        variances = stratum_responses.var(axis=1, dtype=np.float64, ddof=0)
-        expected_sums += means[:, None] * position_counts[None]
-        if stratum_size > 1:
-            finite_population_factor = (
-                position_counts
-                * (stratum_size - position_counts)
-                / (stratum_size - 1)
-            )
-            variance_sums += variances[:, None] * finite_population_factor[None]
-
-    response_flat = np.full((n_units, n_positions), np.nan, dtype=np.float64)
-    null_mean_flat = np.full_like(response_flat, np.nan)
-    null_sd_flat = np.full_like(response_flat, np.nan)
-    for unit_index in range(n_units):
-        sums = np.bincount(
-            positions,
-            weights=response_values[unit_index],
-            minlength=n_positions,
-        )
-        response_flat[unit_index, valid_flat] = sums[valid_flat] / counts[valid_flat]
-    null_mean_flat[:, valid_flat] = (
-        expected_sums[:, valid_flat] / counts[valid_flat]
-    )
-    variance_sums = np.maximum(variance_sums, 0.0)
-    null_sd_flat[:, valid_flat] = (
-        np.sqrt(variance_sums[:, valid_flat]) / counts[valid_flat]
-    )
-    if reference == "bottom_row":
-        n_x = grid_shape[1]
-        baseline = response_flat[:, -2 * n_x:]
-        null_mean_flat[:] = baseline.mean(axis=1)[:, None]
-        null_sd_flat[:] = baseline.std(axis=1, ddof=0)[:, None]
-    testable_flat = (
-        valid_flat[np.newaxis]
-        & np.isfinite(response_flat)
-        & np.isfinite(null_mean_flat)
-        & np.isfinite(null_sd_flat)
-        & (null_sd_flat > 0)
-    )
-    z_flat = np.zeros((n_units, n_positions), dtype=np.float64)
-    z_flat[testable_flat] = (
-        response_flat[testable_flat] - null_mean_flat[testable_flat]
-    ) / null_sd_flat[testable_flat]
-    score_flat = z_flat if alternative == "greater" else -z_flat
-    candidate_flat = testable_flat & (score_flat >= threshold)
-
-    response_map = response_flat.reshape((n_units, *grid_shape))
-    null_mean_map = null_mean_flat.reshape((n_units, *grid_shape))
-    null_sd_map = null_sd_flat.reshape((n_units, *grid_shape))
-    z_map = z_flat.reshape((n_units, *grid_shape))
-    valid_mask = testable_flat.reshape((n_units, *grid_shape))
-    candidate_mask = candidate_flat.reshape((n_units, *grid_shape))
-    if decay:
-        # Freeze the original seeds: neither new neighbors nor multiple seeds
-        # lower the threshold again. Only the horizontal axis may wrap.
-        neighbors = ndimage.maximum_filter(
-            candidate_mask, size=(1, 3, 3),
-            mode=("constant", "constant", "wrap" if wrap else "constant"),
-        )
-        candidate_mask |= (
-            neighbors & valid_mask
-            & (score_flat.reshape(candidate_mask.shape) >= threshold - decay)
-        )
-    cluster_labels = np.zeros((n_units, *grid_shape), dtype=np.int32)
-    cluster_mass_list: list[NDArray[np.float64]] = []
-    for unit_index in range(n_units):
-        labels, masses = _label_clusters(
-            score_flat[unit_index].reshape(grid_shape),
-            candidate_mask[unit_index],
-            wrap_x=wrap,
-        )
-        cluster_labels[unit_index] = labels
-        cluster_mass_list.append(masses)
-
+    grid = _spatial_response_grid(response_values, positions, strata, grid_shape, reference)
+    candidate_mask, cluster_labels, masses = _candidate_clusters(grid, threshold, decay, alternative, wrap)
     if is_shuffle:
-        null_max_masses = np.empty(
-            (n_units, permutation_count),
-            dtype=np.float64,
+        maxima = _permutation_maxima(
+            grid, response_values, positions, count=permutation_count, batch_size=parsed_batch_size,
+            seed=parsed_seed, n_workers=n_workers, threshold=threshold, alternative=alternative,
+            wrap=wrap, show_progress=display_progress,
         )
-        rng = np.random.default_rng(parsed_seed)
-        progress_bar = (
-            _make_progress_bar(
-                total=permutation_count,
-                n_workers=n_workers,
-            )
-            if display_progress
-            else None
-        )
-        executor = None
-        try:
-            executor = (
-                ThreadPoolExecutor(
-                    max_workers=n_workers,
-                    thread_name_prefix="rf-shuffle",
-                )
-                if n_workers > 1
-                else None
-            )
-            completed = 0
-            while completed < permutation_count:
-                current_batch = min(
-                    parsed_batch_size,
-                    permutation_count - completed,
-                )
-                labels_batch = _permuted_label_batch(
-                    positions,
-                    stratum_indices_tuple,
-                    current_batch,
-                    rng,
-                )
-                if executor is not None and n_units == 1:
-                    chunk_count = min(n_workers, current_batch)
-                    chunk_size, extra = divmod(current_batch, chunk_count)
-                    chunk_ranges: list[tuple[int, int]] = []
-                    chunk_start = 0
-                    for chunk_index in range(chunk_count):
-                        chunk_stop = (
-                            chunk_start
-                            + chunk_size
-                            + (chunk_index < extra)
-                        )
-                        chunk_ranges.append((chunk_start, chunk_stop))
-                        chunk_start = chunk_stop
-
-                    def calculate_chunk(
-                        chunk_range: tuple[int, int],
-                    ) -> NDArray[np.float64]:
-                        start, stop = chunk_range
-                        chunk_labels = labels_batch[start:stop]
-                        flat_bins = chunk_labels + (
-                            np.arange(stop - start, dtype=np.int64)[:, None]
-                            * n_positions
-                        )
-                        return _null_masses_for_unit(
-                            response_values[0],
-                            flat_bins,
-                            n_positions,
-                            counts,
-                            valid_flat,
-                            null_mean_flat[0],
-                            null_sd_flat[0],
-                            testable_flat[0],
-                            grid_shape,
-                            threshold,
-                            alternative,
-                            wrap,
-                        )
-
-                    chunk_results = executor.map(calculate_chunk, chunk_ranges)
-                    for (start, stop), chunk_masses in zip(
-                        chunk_ranges,
-                        chunk_results,
-                        strict=True,
-                    ):
-                        null_max_masses[
-                            0,
-                            completed + start : completed + stop,
-                        ] = chunk_masses
-                else:
-                    flat_bins = labels_batch + (
-                        np.arange(current_batch, dtype=np.int64)[:, None]
-                        * n_positions
-                    )
-
-                    def calculate(unit_index: int) -> NDArray[np.float64]:
-                        return _null_masses_for_unit(
-                            response_values[unit_index],
-                            flat_bins,
-                            n_positions,
-                            counts,
-                            valid_flat,
-                            null_mean_flat[unit_index],
-                            null_sd_flat[unit_index],
-                            testable_flat[unit_index],
-                            grid_shape,
-                            threshold,
-                            alternative,
-                            wrap,
-                        )
-
-                    if executor is None:
-                        batch_results = map(calculate, range(n_units))
-                    else:
-                        batch_results = executor.map(calculate, range(n_units))
-                    for unit_index, unit_masses in enumerate(batch_results):
-                        null_max_masses[
-                            unit_index,
-                            completed : completed + current_batch,
-                        ] = unit_masses
-                completed += current_batch
-                if progress_bar is not None:
-                    progress_bar.update(current_batch)
-        finally:
-            if executor is not None:
-                executor.shutdown(wait=True)
-            if progress_bar is not None:
-                progress_bar.close()
     else:
-        null_max_masses = np.empty((n_units, 0), dtype=np.float64)
+        maxima = np.empty((n_units, 0))
 
-    cluster_pvalue_list: list[NDArray[np.float64]] = []
-    significant_mask = np.zeros((n_units, *grid_shape), dtype=bool)
-    filled_mask = np.zeros_like(significant_mask)
-    final_mask = np.zeros_like(significant_mask)
-    for unit_index, masses in enumerate(cluster_mass_list):
-        if is_shuffle:
-            pvalues = _cluster_pvalues(masses, null_max_masses[unit_index])
-            significant_cluster_ids = np.flatnonzero(pvalues <= parsed_alpha) + 1
-            significant_labels = np.where(
-                np.isin(cluster_labels[unit_index], significant_cluster_ids),
-                cluster_labels[unit_index],
-                0,
-            ).astype(np.int32, copy=False)
-            significant_mask[unit_index] = significant_labels > 0
-            if fill_holes:
-                filled_mask[unit_index] = _fill_single_holes(
-                    significant_labels,
-                    valid_mask[unit_index],
-                    wrap_x=wrap,
-                    min_hole_neighbors=minimum_neighbors,
-                )
-            final_mask[unit_index] = (
-                significant_mask[unit_index] | filled_mask[unit_index]
-            )
-        else:
-            pvalues = np.full(masses.shape, np.nan, dtype=np.float64)
-            labels = cluster_labels[unit_index]
-            component_sizes = np.bincount(labels.ravel())
-            final_mask[unit_index] = candidate_mask[unit_index] & (
-                component_sizes[labels] > parsed_drop_bins
-            )
-        cluster_pvalue_list.append(pvalues)
-
-    cluster_masses = tuple(_freeze(item) for item in cluster_mass_list)
-    cluster_pvalues = tuple(_freeze(item) for item in cluster_pvalue_list)
-    arrays = (
-        output_unit_ids,
-        response_map,
-        null_mean_map,
-        null_sd_map,
-        z_map,
-        valid_mask,
-        candidate_mask,
-        cluster_labels,
-        significant_mask,
-        filled_mask,
-        final_mask,
-        null_max_masses,
+    output_shape = (n_units, *grid_shape)
+    valid = grid.testable.reshape(output_shape)
+    pvalues, significant, filled, retained = _filter_clusters(
+        cluster_labels, masses, candidate_mask, valid, maxima, shuffle=is_shuffle, alpha=parsed_alpha,
+        fill_holes=fill_holes, minimum_neighbors=minimum_neighbors, wrap=wrap, drop_bins=parsed_drop_bins,
     )
-    for array in arrays:
-        _freeze(array)
-
     return {
-        "unit_ids": output_unit_ids,
-        "response_map": response_map,
-        "null_mean_map": null_mean_map,
-        "null_sd_map": null_sd_map,
-        "z_map": z_map,
-        "valid_mask": valid_mask,
-        "candidate_mask": candidate_mask,
-        "cluster_labels": cluster_labels,
-        "cluster_masses": cluster_masses,
-        "cluster_pvalues": cluster_pvalues,
-        "significant_mask": significant_mask,
-        "filled_mask": filled_mask,
-        "final_mask": final_mask,
-        "null_max_masses": null_max_masses,
+        "unit_ids": _freeze(output_unit_ids),
+        "response_map": _freeze(grid.responses.reshape(output_shape)),
+        "null_mean_map": _freeze(grid.null_mean.reshape(output_shape)),
+        "null_sd_map": _freeze(grid.null_sd.reshape(output_shape)),
+        "z_map": _freeze(grid.z.reshape(output_shape)),
+        "valid_mask": _freeze(valid),
+        "candidate_mask": _freeze(candidate_mask),
+        "cluster_labels": _freeze(cluster_labels),
+        "cluster_masses": tuple(_freeze(item) for item in masses),
+        "cluster_pvalues": pvalues,
+        "significant_mask": _freeze(significant),
+        "filled_mask": _freeze(filled),
+        "final_mask": _freeze(retained),
+        "null_max_masses": _freeze(maxima),
         "is_significance_tested": is_shuffle,
         "n_workers": n_workers,
     }

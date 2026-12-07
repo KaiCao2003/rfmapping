@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from .models import RFMapList, _make_rf_map
+from .models import RFMapList
 
 
 def smooth_rf_maps(maps: RFMapList) -> RFMapList:
@@ -46,11 +46,11 @@ def smooth_rf_maps(maps: RFMapList) -> RFMapList:
                 denominator += wy * wx * presentations[region]
         smoothed = np.divide(numerator, denominator, out=np.full_like(values, np.nan),
                              where=valid & (denominator > 0))
-        output.append(_make_rf_map(
+        output.append(item._from_arrays(
             unit_index=item.unit_index, unit_id=item.unit_id,
             spike_counts=smoothed[..., None], x_positions=item.x_positions,
             y_positions=item.y_positions, time_bin_edges_s=item.time_bin_edges_s,
             presentation_counts=item.presentation_counts, source_path=item.source_path,
             metadata={**item.metadata, "spatialPreprocessing": preprocessing},
         ))
-    return RFMapList(output, maps.source_path)
+    return type(maps)(output, maps.source_path)

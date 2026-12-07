@@ -2,13 +2,12 @@
 from __future__ import annotations
 import csv
 import json
-from copy import deepcopy
 from pathlib import Path
 from typing import Any
 import numpy as np
 from RF.paths import resolve_rf_source
 from Utils.json_tools import read_formatted_json
-from .models import RFMapList, _make_rf_map
+from .models import RFMapList
 from ._validation import (
     _axis_name, _counts_are_numeric, _flat_list, _integer, _number,
     _presentation_matrix, _readonly_array, _spatial_axis,
@@ -16,7 +15,7 @@ from ._validation import (
 from ._cache import read_rf_result, save_rf_result, rf_result_path
 from .results import RFResult
 
-__all__ = ["load_rfmap", "load_rf", "save_rf", "rf_result_path", "rf_tc_table", "save_rf_tc", "load_rf_tc"]
+__all__ = ["load_rfmap", "load_rf_grid", "load_rf", "save_rf", "rf_result_path", "rf_tc_table", "save_rf_tc", "load_rf_tc"]
 
 _STRUCTURAL_JSON_FIELDS = {
     "unitsSpikeCounts",
@@ -29,12 +28,34 @@ _STRUCTURAL_JSON_FIELDS = {
 }
 
 
+def _is_indexed_npz(source_path: Path) -> bool:
+    with source_path.open("rb") as stream:
+        return stream.read(4) == b"PK\x03\x04"
+
+
+def _grid_coordinates(x, y, *, n_y=None):
+    """Decode the native grid, including MATLAB's scalar y for a bar map."""
+    return (
+        _readonly_array([_number(v, "xPositions value") for v in _flat_list(x, "xPositions")], dtype=float),
+        _readonly_array([_number(v, "yPositions value") for v in _spatial_axis(y, "yPositions", n_y)], dtype=float),
+    )
+
+
+def load_rf_grid(path: str | Path) -> tuple[np.ndarray, np.ndarray]:
+    """Read native x and y coordinates without decompressing indexed unit responses."""
+    source = resolve_rf_source(path)
+    if _is_indexed_npz(source):
+        with np.load(source, allow_pickle=False) as archive:
+            x, y = archive["xPositions"].tolist(), archive["yPositions"].tolist()
+    else:
+        raw = read_formatted_json(source)
+        x, y = raw["xPositions"], raw["yPositions"]
+    return _grid_coordinates(x, y)
+
+
 def _read_rf_source(source_path: Path) -> dict[str, Any]:
     """Read legacy JSON or MATLAB's indexed NPZ without expanding counts to lists."""
-
-    with source_path.open("rb") as stream:
-        indexed_npz = stream.read(4) == b"PK\x03\x04"
-    if not indexed_npz:
+    if not _is_indexed_npz(source_path):
         return read_formatted_json(source_path)
 
     with np.load(source_path, allow_pickle=False) as archive:
@@ -45,12 +66,11 @@ def _read_rf_source(source_path: Path) -> dict[str, Any]:
             raw[name] = archive[name].tolist()
         if "stimulusPresentationCounts" in archive:
             raw["stimulusPresentationCounts"] = archive["stimulusPresentationCounts"].tolist()
-        raw["unitsSpikeCounts"] = np.stack([
+        raw["unitsSpikeCounts"] = [
             archive[f"unit_{_integer(unit_id, 'unitPool value')}"]
             for unit_id in raw["unitPool"]
-        ])
+        ]
     return raw
-
 
 
 def load_rf_maps(path: str | Path) -> RFMapList:
@@ -62,7 +82,33 @@ def load_rf_maps(path: str | Path) -> RFMapList:
     """
 
     source_path = resolve_rf_source(path)
-    raw = _read_rf_source(source_path)
+    return _decode_rf_maps(_read_rf_source(source_path), source_path, RFMapList)
+
+
+def _decode_unit_counts(values, shape, stored_rates):
+    """Keep one array per unit, with a common dtype for both JSON and indexed NPZ."""
+    if not _counts_are_numeric(values, allow_null=True):
+        raise ValueError(
+            "unitsSpikeCounts contains a value that is not numeric "
+            "(real numbers only; bool is invalid)"
+        )
+    if not isinstance(values, (list, np.ndarray)) or len(values) != shape[0]:
+        raise ValueError(f"unitsSpikeCounts must have shape {shape}")
+    try:
+        units = [np.asarray(unit) for unit in values]
+        dtype = np.dtype(float) if stored_rates else np.result_type(*(unit.dtype for unit in units))
+        if dtype == object:  # JSON null represents an unmeasured bin.
+            dtype = np.dtype(float)
+        units = [np.asarray(unit, dtype=dtype) for unit in units]
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"Unable to parse unitsSpikeCounts: {exc}") from exc
+    if any(unit.shape != shape[1:] for unit in units):
+        raise ValueError(f"unitsSpikeCounts must have shape {shape}")
+    return units
+
+
+def _decode_rf_maps(raw, source_path, collection_type):
+    """Construct unit maps from decoded fields for both RF import paths."""
     if not isinstance(raw, dict):
         raise ValueError("RF mapping JSON must contain an object at the top level")
     required = {
@@ -88,25 +134,7 @@ def load_rf_maps(path: str | Path) -> RFMapList:
     n_units, n_y, n_x, n_time_bins = shape
 
     stored_rates = raw.get("responseUnits") == "Hz"
-    if not _counts_are_numeric(raw["unitsSpikeCounts"], allow_null=True):
-        raise ValueError(
-            "unitsSpikeCounts contains a value that is not numeric "
-            "(real numbers only; bool is invalid)"
-        )
-    try:
-        spike_counts = np.asarray(
-            raw["unitsSpikeCounts"], dtype=float if stored_rates else None,
-        )
-        if spike_counts.dtype == object:
-            spike_counts = spike_counts.astype(float)
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError(f"Unable to parse unitsSpikeCounts: {exc}") from exc
-    if spike_counts.shape != shape:
-        raise ValueError(
-            f"unitsSpikeCounts has shape {spike_counts.shape}, expected {shape}"
-        )
-    if np.any(np.isinf(spike_counts)) or np.any(spike_counts < 0):
-        raise ValueError("unitsSpikeCounts values must be non-negative numbers or null")
+    spike_counts = _decode_unit_counts(raw["unitsSpikeCounts"], shape, stored_rates)
 
     unit_pool = tuple(
         _integer(value, "unitPool value")
@@ -117,20 +145,7 @@ def load_rf_maps(path: str | Path) -> RFMapList:
     if len(set(unit_pool)) != len(unit_pool):
         raise ValueError("unitPool must contain unique unit IDs")
 
-    x_positions = _readonly_array(
-        [
-            _number(value, "xPositions value")
-            for value in _flat_list(raw["xPositions"], "xPositions")
-        ],
-        dtype=float,
-    )
-    y_positions = _readonly_array(
-        [
-            _number(value, "yPositions value")
-            for value in _spatial_axis(raw["yPositions"], "yPositions", n_y)
-        ],
-        dtype=float,
-    )
+    x_positions, y_positions = _grid_coordinates(raw["xPositions"], raw["yPositions"], n_y=n_y)
     time_bin_edges_s = _readonly_array(
         [
             _number(value, "timeBinEdges value")
@@ -166,24 +181,21 @@ def load_rf_maps(path: str | Path) -> RFMapList:
         if not np.all(np.isfinite(occupancy_time_s)) or np.any(occupancy_time_s < 0):
             raise ValueError("occupancyTimeSec must contain finite, non-negative seconds")
         unpresented |= occupancy_time_s == 0
-    absent_values = spike_counts[:, unpresented, :]
-    if np.any(np.isfinite(absent_values) & (absent_values != 0)):
-        raise ValueError("unpresented RF positions must have zero counts or missing rates")
+    for unit_counts in spike_counts:
+        if np.any(np.isinf(unit_counts)) or np.any(unit_counts < 0):
+            raise ValueError("unitsSpikeCounts values must be non-negative numbers or null")
+        absent_values = unit_counts[unpresented]
+        if np.any(np.isfinite(absent_values) & (absent_values != 0)):
+            raise ValueError("unpresented RF positions must have zero counts or missing rates")
 
-    spike_counts.setflags(write=False)
-
-    metadata = {
-        key: deepcopy(value)
-        for key, value in raw.items()
-        if key not in _STRUCTURAL_JSON_FIELDS
-    }
+    metadata = {key: value for key, value in raw.items() if key not in _STRUCTURAL_JSON_FIELDS}
     if not stored_rates:
         metadata["responseUnits"] = "spike_count"
         metadata["responseNormalization"] = "none"
     if occupancy_time_s is not None:
         metadata["occupancyTimeSec"] = occupancy_time_s.tolist()
     maps = [
-        _make_rf_map(
+        collection_type.map_type._from_arrays(
             unit_index=unit_index,
             unit_id=unit_id,
             spike_counts=spike_counts[unit_index],
@@ -196,7 +208,7 @@ def load_rf_maps(path: str | Path) -> RFMapList:
         )
         for unit_index, unit_id in enumerate(unit_pool)
     ]
-    return RFMapList(maps, source_path)
+    return collection_type(maps, source_path)
 
 
 
