@@ -102,4 +102,3 @@ def select_grey_baseline(table, unit_ids):
     if missing:
         raise ValueError(f"grey reference lacks RF unit IDs {missing}")
     return table[[row_for_id[uid] for uid in unit_ids], 1:]
-
